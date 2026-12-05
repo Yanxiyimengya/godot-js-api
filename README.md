@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<img src="docs/public/assets/logo.svg" width="240" alt="Godot JavaScript Runtime" />
+<img src="docs/public/assets/logo.svg" width="400" alt="Godot JavaScript Runtime" />
 
 **A QuickJS-based GDExtension for running JavaScript in Godot**
 
