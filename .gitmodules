@@ -1,0 +1,8 @@
+[submodule "thirdparty/godot-cpp"]
+	path = thirdparty/godot-cpp
+	url = https://github.com/godotengine/godot-cpp.git
+	branch = 4.3
+[submodule "thirdparty/quickjs-ng"]
+	path = thirdparty/quickjs-ng
+	url = https://github.com/quickjs-ng/quickjs.git
+	branch = master

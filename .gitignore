@@ -1,0 +1,43 @@
+# Build directories
+/build/
+/cmake-build-*/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Compiled binaries
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.so
+*.dylib
+*.a
+*.o
+*.obj
+*.wasm
+
+# Temporary & log files
+*.tmp
+*.TMP
+*.log
+~*.dll*
+
+# Godot cache
+example/.godot/
+.godot/
+
+# VitePress docs cache
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+
+# IDE
+.vscode/
+.vs/
+.idea/
+__pycache__/
+*.pyc
+

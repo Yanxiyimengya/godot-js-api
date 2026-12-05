@@ -1,0 +1,39 @@
+[gd_scene format=3 uid="uid://ohlptv3ak3un"]
+
+[ext_resource type="Script" uid="uid://dfh2u8wtbkrq5" path="res://test/test_suite.gd" id="1_suite"]
+[ext_resource type="Script" uid="uid://dt2wrl3msdad1" path="res://test/units/test_01_eval_and_errors.gd" id="2_u1"]
+[ext_resource type="Script" uid="uid://d3gl2x72horxq" path="res://test/units/test_02_sandbox_and_lifecycle.gd" id="3_u2"]
+[ext_resource type="Script" uid="uid://m018g6xwusyj" path="res://test/units/test_03_marshalling_and_callable.gd" id="4_u3"]
+[ext_resource type="Script" uid="uid://cssmywtjnf7q0" path="res://test/units/test_04_object_access_policy.gd" id="5_u4"]
+[ext_resource type="Script" uid="uid://btad6qntgbmrk" path="res://test/units/test_05_custom_classes.gd" id="6_u5"]
+[ext_resource type="Script" uid="uid://biq76p7i0ddor" path="res://test/units/test_06_builtin_math_types.gd" id="7_u6"]
+[ext_resource type="Script" uid="uid://cev78co7vullb" path="res://test/units/test_07_modules_and_bytecode.gd" id="8_u7"]
+[ext_resource type="Script" uid="uid://drj0gmd2sdycv" path="res://test/units/test_08_async_timers_and_console.gd" id="9_u8"]
+
+[node name="TestSuite" type="Node" unique_id=1430463852]
+script = ExtResource("1_suite")
+
+[node name="Test01_EvalAndErrors" type="Node" parent="." unique_id=742193350]
+script = ExtResource("2_u1")
+
+[node name="Test02_SandboxAndLifecycle" type="Node" parent="." unique_id=888126706]
+script = ExtResource("3_u2")
+
+[node name="Test03_MarshallingAndCallable" type="Node" parent="." unique_id=2081718741]
+script = ExtResource("4_u3")
+
+[node name="Test04_ObjectAccessPolicy" type="Node" parent="." unique_id=1985344060]
+script = ExtResource("5_u4")
+
+[node name="Test05_CustomClasses" type="Node" parent="." unique_id=1741139400]
+script = ExtResource("6_u5")
+test_enabled = false
+
+[node name="Test06_BuiltinMathTypes" type="Node" parent="." unique_id=1551702218]
+script = ExtResource("7_u6")
+
+[node name="Test07_ModulesAndBytecode" type="Node" parent="." unique_id=331676328]
+script = ExtResource("8_u7")
+
+[node name="Test08_AsyncTimersAndConsole" type="Node" parent="." unique_id=1775918561]
+script = ExtResource("9_u8")
