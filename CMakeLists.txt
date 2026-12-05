@@ -73,8 +73,14 @@ if(WIN32)
 elseif(APPLE)
     if(IOS)
         set(GDJS_PLATFORM_NAME "ios")
+        if(CMAKE_OSX_SYSROOT MATCHES "iphonesimulator" OR CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+            set(GDJS_ARCH_NAME "universal.simulator")
+        else()
+            set(GDJS_ARCH_NAME "arm64")
+        endif()
     else()
         set(GDJS_PLATFORM_NAME "macos")
+        set(GDJS_ARCH_NAME "universal")
     endif()
 elseif(ANDROID)
     set(GDJS_PLATFORM_NAME "android")
@@ -98,17 +104,16 @@ endif()
 set_target_properties(godot_js_runtime PROPERTIES
     PREFIX "lib"
     OUTPUT_NAME "godot_js_runtime.${GDJS_PLATFORM_NAME}.${GDJS_TARGET_TYPE}.${GDJS_ARCH_NAME}"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin/${GDJS_PLATFORM_NAME}"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin/${GDJS_PLATFORM_NAME}"
-    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin/${GDJS_PLATFORM_NAME}"
-    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin/${GDJS_PLATFORM_NAME}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
 )
 
-if(APPLE AND NOT IOS)
+if(APPLE)
     set_target_properties(godot_js_runtime PROPERTIES
-        FRAMEWORK TRUE
-        FRAMEWORK_VERSION A
-        MACOSX_FRAMEWORK_IDENTIFIER "org.godotjsruntime.gdextension"
-        OUTPUT_NAME "libgodot_js_runtime.macos.${GDJS_TARGET_TYPE}"
+        MACOSX_RPATH ON
+        INSTALL_NAME_DIR "@rpath"
+        BUILD_WITH_INSTALL_NAME_DIR ON
     )
 endif()
