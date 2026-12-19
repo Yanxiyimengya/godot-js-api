@@ -30,6 +30,14 @@ func _run_tests() -> void:
 	ctx.set_excluded_members(PackedStringArray([]))
 	assert_eq(ctx.eval("hero.name"), "Hero", "Clearing excluded members restores access")
 
+	# Object conversion may re-enter Godot and revoke a write in progress.
+	ctx.set_global("revoke", func(): ctx.set_excluded_members(PackedStringArray(["name"])))
+	var denied = ctx.eval("hero.name = {get x(){revoke(); return 1}}")
+	assert_true(denied is JSError and denied.name == "TypeError", "Reentrant write checks policy again")
+	assert_eq(node.name, &"Hero", "Denied write leaves object untouched")
+	ctx.set_excluded_members(PackedStringArray([]))
+	ctx.delete_global("revoke")
+
 	# Freed Node raises ReferenceError instead of crashing
 	node.free()
 	var freed_err = ctx.eval("hero.name")

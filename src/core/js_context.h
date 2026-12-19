@@ -3,10 +3,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/classes/script.hpp>
@@ -22,6 +18,7 @@
 #include "core/handle_registry.h"
 #include "core/js_error.h"
 #include "core/js_runtime.h"
+#include "interop/object_bindings.h"
 
 namespace godot {
 class JSContext;
@@ -32,13 +29,17 @@ class JSBytecodeOptions;
 
 namespace gdjs {
 
-struct CustomClassDescriptor;
-struct RegisteredModuleEntry;
+class ClassRegistry;
+class ModuleRegistry;
+class SignalConnections;
 
-struct StringNameHash {
-    size_t operator()(const godot::StringName &sn) const noexcept {
-        return static_cast<size_t>(sn.hash());
-    }
+struct ContextStats {
+    int64_t handles = 0;
+    int64_t names = 0;
+    int64_t members = 0;
+    int64_t wrappers = 0;
+    int64_t modules = 0;
+    int64_t connections = 0;
 };
 
 class JSContextImpl : public std::enable_shared_from_this<JSContextImpl> {
@@ -55,15 +56,12 @@ public:
     ::JSContext *raw_context() const noexcept { return raw_ctx_; }
     const std::shared_ptr<JSRuntimeImpl> &runtime_impl() const noexcept { return rt_impl_; }
     HandleRegistry &handle_registry() noexcept { return handle_registry_; }
-    size_t object_wrapper_count() const noexcept { return object_wrapper_cache_.size(); }
-    size_t registered_module_count() const noexcept { return registered_modules_.size(); }
-    void track_signal_connection(const godot::Signal &signal, const godot::Callable &callback);
-    void untrack_signal_connection(const godot::Signal &signal, const godot::Callable &callback);
-    size_t signal_connection_count() const noexcept { return signal_connections_.size(); }
+    ObjectBindings &bindings() noexcept { return bindings_; }
+    void accumulate_stats(ContextStats &stats) const;
+    ClassRegistry &classes() noexcept;
+    ModuleRegistry &modules() noexcept;
+    SignalConnections &connections() noexcept;
     bool has_capability(uint32_t capability) const noexcept { return (capabilities_ & capability) != 0; }
-    bool is_member_excluded(const godot::StringName &name) const { return !excluded_members_.empty() && excluded_members_.contains(name); }
-    void set_excluded_members(const godot::PackedStringArray &members);
-
     bool is_disposed() const noexcept {
         return dispose_requested_.load(std::memory_order_acquire) || rt_impl_->is_disposed();
     }
@@ -71,54 +69,6 @@ public:
 
     bool int64_as_bigint() const noexcept { return int64_as_bigint_; }
     void set_int64_as_bigint(bool enabled) noexcept { int64_as_bigint_ = enabled; }
-
-    bool in_module_loader() const noexcept { return in_module_loader_; }
-    void set_in_module_loader(bool flag) noexcept { in_module_loader_ = flag; }
-
-    JSAtom get_atom(const godot::StringName &name);
-
-    // Reverse O(1) JSAtom -> StringName cache (returns nullptr for Symbols).
-    const godot::StringName *get_string_name(JSAtom atom);
-
-    // Assigns a compact per-context uint32_t type_id for each distinct (class_name, script_id) pair.
-    uint32_t get_or_assign_object_type_id(const godot::StringName &class_name, uint64_t script_id);
-
-    struct ResolvedMemberEntry {
-        const godot::StringName *member_name = nullptr;
-        JSValue method_trampoline = JS_UNDEFINED; // non-owning view into method_trampoline_cache_
-        bool is_method = false;
-    };
-
-    // Single-lookup O(1) uint64_t cache: key = (uint64_t(type_id) << 32) | uint64_t(atom).
-    const ResolvedMemberEntry *find_resolved_member(uint32_t type_id, JSAtom atom) const;
-    const ResolvedMemberEntry &cache_resolved_member(uint32_t type_id, JSAtom atom, const ResolvedMemberEntry &entry);
-    void invalidate_resolved_members() { resolved_member_cache_.clear(); }
-
-    // Cached shared method trampoline pool (0 allocation per method access, preserves fn === fn).
-    JSValue get_or_create_method_trampoline(
-        JSAtom atom,
-        const godot::StringName &method_name,
-        JSCFunctionMagic *magic_cb,
-        JSCFunctionData *fallback_cb);
-    const godot::StringName &get_cached_method_name(int slot_id) const;
-
-    // Weak-view Godot Object wrapper identity cache (guarantees objA === objA).
-    JSValue find_cached_object_wrapper(uint64_t object_id) const;
-    void cache_object_wrapper(uint64_t object_id, JSValue js_obj);
-    void erase_cached_object_wrapper(uint64_t object_id);
-
-    // Custom class & exposed script storage.
-    size_t add_custom_class_descriptor(const std::shared_ptr<CustomClassDescriptor> &desc);
-    std::shared_ptr<CustomClassDescriptor> get_custom_class_descriptor(size_t idx) const;
-
-    size_t add_exposed_script(const godot::Ref<godot::Script> &script);
-    godot::Ref<godot::Script> get_exposed_script(size_t idx) const;
-
-    // Context-scoped virtual module registry.
-    void register_module_entry(const godot::String &name, RegisteredModuleEntry entry);
-    bool unregister_module_entry(const godot::String &name);
-    bool has_registered_module(const godot::String &name) const;
-    const RegisteredModuleEntry *find_registered_module(const godot::String &name) const;
 
     void emit_error(const godot::Ref<godot::JSError> &err);
     void clear_owner_pointer() noexcept { owner_godot_obj_ = nullptr; }
@@ -128,50 +78,19 @@ public:
     void finalize_dispose();
 
 private:
-    struct ObjectTypeKey {
-        godot::StringName class_name;
-        uint64_t script_id = 0;
-
-        bool operator==(const ObjectTypeKey &o) const noexcept {
-            return script_id == o.script_id && class_name == o.class_name;
-        }
-    };
-
-    struct ObjectTypeKeyHash {
-        size_t operator()(const ObjectTypeKey &k) const noexcept {
-            size_t h1 = static_cast<size_t>(k.class_name.hash());
-            size_t h2 = std::hash<uint64_t>{}(k.script_id);
-            return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + 0x9e3779b9 + (h1 << 6) + (h1 >> 2));
-        }
-    };
-
     void init_intrinsics(uint32_t capabilities);
-    void free_atom_cache();
-    void free_method_trampoline_cache();
-
     godot::JSContext *owner_godot_obj_ = nullptr;
     std::shared_ptr<JSRuntimeImpl> rt_impl_;
     ::JSContext *raw_ctx_ = nullptr;
     HandleRegistry handle_registry_;
+    ObjectBindings bindings_;
     uint32_t capabilities_;
-    std::unordered_set<godot::StringName, StringNameHash> excluded_members_;
-    std::unordered_map<godot::StringName, JSAtom, StringNameHash> atom_cache_;
-    std::unordered_map<JSAtom, godot::StringName> atom_to_sn_cache_;
-    std::unordered_map<JSAtom, JSValue> method_trampoline_cache_;
-    std::vector<godot::StringName> cached_method_names_;
-    std::unordered_map<ObjectTypeKey, uint32_t, ObjectTypeKeyHash> object_type_ids_;
-    uint32_t next_object_type_id_ = 1;
-    std::unordered_map<uint64_t, ResolvedMemberEntry> resolved_member_cache_;
-    std::unordered_map<uint64_t, JSValue> object_wrapper_cache_;
-    std::vector<std::shared_ptr<CustomClassDescriptor>> custom_classes_;
-    std::vector<godot::Ref<godot::Script>> exposed_scripts_;
-    std::vector<std::pair<godot::Signal, godot::Callable>> signal_connections_;
-    std::unordered_map<std::string, RegisteredModuleEntry> registered_modules_;
+    struct Resources;
+    std::unique_ptr<Resources> resources_;
 
     std::atomic<bool> dispose_requested_{false};
     bool finalized_ = false;
     bool int64_as_bigint_ = false;
-    bool in_module_loader_ = false;
 };
 
 } // namespace gdjs

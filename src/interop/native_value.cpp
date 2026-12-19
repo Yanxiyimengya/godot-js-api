@@ -1,4 +1,5 @@
 #include "interop/native_value.h"
+#include "interop/signal_connections.h"
 
 #include <array>
 #include <new>
@@ -124,9 +125,9 @@ JSValue operate(::JSContext *raw, JSValueConst receiver, int argc, JSValueConst 
             const godot::Signal signal = *value;
             const godot::Callable callback = values[0];
             if (member == godot::StringName("connect") && static_cast<int64_t>(result) == godot::OK) {
-                ctx->track_signal_connection(signal, callback);
+                ctx->connections().track(signal, callback);
             } else if (member == godot::StringName("disconnect")) {
-                ctx->untrack_signal_connection(signal, callback);
+                ctx->connections().untrack(signal, callback);
             }
         }
         return Marshaller::variant_to_js(ctx, result);

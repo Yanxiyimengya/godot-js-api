@@ -1,14 +1,11 @@
 #include "interop/marshaller.h"
 
 #include <cmath>
-#include <cstring>
+#include <optional>
+#include <unordered_set>
+#include <utility>
 
 #include <godot_cpp/classes/object.hpp>
-#include <godot_cpp/variant/packed_byte_array.hpp>
-#include <godot_cpp/variant/packed_float32_array.hpp>
-#include <godot_cpp/variant/packed_float64_array.hpp>
-#include <godot_cpp/variant/packed_int32_array.hpp>
-#include <godot_cpp/variant/packed_int64_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include "builtins/builtin_types.h"
@@ -21,13 +18,41 @@
 #include "proxies/js_function.h"
 #include "proxies/js_object.h"
 #include "proxies/js_promise.h"
+#include "values/js_array.h"
+#include "values/packed_arrays.h"
 
 namespace gdjs {
+
+struct Marshaller::ConversionState {
+    size_t remaining_entries = kMaxContainerEntries;
+    // Most calls convert scalars, wrapped objects or typed arrays only.
+    // Allocate cycle detection storage on the first recursive container.
+    std::optional<std::unordered_set<void *>> visited;
+
+    bool enter(void *ptr) {
+        if (!visited) visited.emplace();
+        return visited->insert(ptr).second;
+    }
+    void leave(void *ptr) { visited->erase(ptr); }
+};
 
 namespace {
 
 constexpr int64_t kMaxSafeInt = 9007199254740991LL;  // 2^53 - 1
 constexpr int64_t kMinSafeInt = -9007199254740991LL; // -(2^53 - 1)
+
+godot::Variant decode_number(::JSContext *ctx, JSValueConst value) {
+    if (JS_VALUE_GET_TAG(value) == JS_TAG_INT) {
+        return static_cast<int64_t>(JS_VALUE_GET_INT(value));
+    }
+    double d = 0.0;
+    JS_ToFloat64(ctx, &d, value);
+    if (std::isfinite(d) && std::floor(d) == d &&
+        d >= static_cast<double>(kMinSafeInt) && d <= static_cast<double>(kMaxSafeInt)) {
+        return static_cast<int64_t>(d);
+    }
+    return d;
+}
 
 bool is_plain_object(::JSContext *ctx, JSValueConst val) {
     if (!JS_IsObject(val) || JS_IsArray(val) || JS_IsFunction(ctx, val)) {
@@ -57,19 +82,6 @@ bool reserve_entries(::JSContext *ctx, size_t &remaining, size_t count) {
     return true;
 }
 
-template <class PackedArray>
-godot::Variant copy_packed_array(::JSContext *ctx, const uint8_t *data, size_t byte_length, size_t element_size) {
-    PackedArray out;
-    if (out.resize(static_cast<int64_t>(byte_length / element_size)) != godot::OK) {
-        JS_ThrowOutOfMemory(ctx);
-        return {};
-    }
-    if (byte_length > 0) {
-        std::memcpy(out.ptrw(), data, byte_length);
-    }
-    return out;
-}
-
 JSValue throw_security_error(::JSContext *ctx, const char *msg) {
     JSValue err = JS_NewError(ctx);
     JS_DefinePropertyValueStr(ctx, err, "name", JS_NewString(ctx, "SecurityError"), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
@@ -80,7 +92,8 @@ JSValue throw_security_error(::JSContext *ctx, const char *msg) {
 } // namespace
 
 JSValue Marshaller::variant_to_js(JSContextImpl *ctx_impl, const godot::Variant &val, int max_depth) {
-    return variant_to_js_impl(ctx_impl, val, 0, max_depth, nullptr);
+    size_t remaining = kMaxContainerEntries;
+    return variant_to_js_impl(ctx_impl, val, 0, max_depth, remaining);
 }
 
 JSValue Marshaller::variant_to_js_impl(
@@ -88,7 +101,7 @@ JSValue Marshaller::variant_to_js_impl(
     const godot::Variant &val,
     int depth,
     int max_depth,
-    std::unordered_set<const void *> *visited) {
+    size_t &remaining) {
     ::JSContext *raw_ctx = ctx_impl->raw_context();
     if (depth > max_depth) {
         return JS_ThrowRangeError(raw_ctx, "Maximum conversion depth (%d) exceeded", max_depth);
@@ -150,81 +163,27 @@ JSValue Marshaller::variant_to_js_impl(
         case godot::Variant::AABB:
             return builtins::wrap_aabb(ctx_impl, static_cast<godot::AABB>(val));
 
-        case godot::Variant::PACKED_BYTE_ARRAY: {
-            if (!ctx_impl->has_capability(godot::JSRuntime::CAP_TYPED_ARRAYS)) {
-                return wrap_native_value(ctx_impl, val);
-            }
-            godot::PackedByteArray pba = val;
-            return JS_NewUint8ArrayCopy(raw_ctx, pba.ptr(), static_cast<size_t>(pba.size()));
-        }
-        case godot::Variant::PACKED_INT32_ARRAY: {
-            if (!ctx_impl->has_capability(godot::JSRuntime::CAP_TYPED_ARRAYS)) {
-                return wrap_native_value(ctx_impl, val);
-            }
-            godot::PackedInt32Array pia = val;
-            size_t byte_len = static_cast<size_t>(pia.size()) * sizeof(int32_t);
-            JSValue ab = JS_NewArrayBufferCopy(raw_ctx, reinterpret_cast<const uint8_t *>(pia.ptr()), byte_len);
-            if (JS_IsException(ab)) return ab;
-            JSValue ta = JS_NewTypedArray(raw_ctx, 1, &ab, JS_TYPED_ARRAY_INT32);
-            JS_FreeValue(raw_ctx, ab);
-            return ta;
-        }
-        case godot::Variant::PACKED_INT64_ARRAY: {
-            if (!ctx_impl->has_capability(godot::JSRuntime::CAP_TYPED_ARRAYS)) {
-                return wrap_native_value(ctx_impl, val);
-            }
-            godot::PackedInt64Array array = val;
-            const size_t byte_length = static_cast<size_t>(array.size()) * sizeof(int64_t);
-            JSValue buffer = JS_NewArrayBufferCopy(raw_ctx, reinterpret_cast<const uint8_t *>(array.ptr()), byte_length);
-            if (JS_IsException(buffer)) {
-                return buffer;
-            }
-            JSValue typed = JS_NewTypedArray(raw_ctx, 1, &buffer, JS_TYPED_ARRAY_BIG_INT64);
-            JS_FreeValue(raw_ctx, buffer);
-            return typed;
-        }
-        case godot::Variant::PACKED_FLOAT32_ARRAY: {
-            if (!ctx_impl->has_capability(godot::JSRuntime::CAP_TYPED_ARRAYS)) {
-                return wrap_native_value(ctx_impl, val);
-            }
-            godot::PackedFloat32Array pfa = val;
-            size_t byte_len = static_cast<size_t>(pfa.size()) * sizeof(float);
-            JSValue ab = JS_NewArrayBufferCopy(raw_ctx, reinterpret_cast<const uint8_t *>(pfa.ptr()), byte_len);
-            if (JS_IsException(ab)) return ab;
-            JSValue ta = JS_NewTypedArray(raw_ctx, 1, &ab, JS_TYPED_ARRAY_FLOAT32);
-            JS_FreeValue(raw_ctx, ab);
-            return ta;
-        }
-        case godot::Variant::PACKED_FLOAT64_ARRAY: {
-            if (!ctx_impl->has_capability(godot::JSRuntime::CAP_TYPED_ARRAYS)) {
-                return wrap_native_value(ctx_impl, val);
-            }
-            godot::PackedFloat64Array pda = val;
-            size_t byte_len = static_cast<size_t>(pda.size()) * sizeof(double);
-            JSValue ab = JS_NewArrayBufferCopy(raw_ctx, reinterpret_cast<const uint8_t *>(pda.ptr()), byte_len);
-            if (JS_IsException(ab)) return ab;
-            JSValue ta = JS_NewTypedArray(raw_ctx, 1, &ab, JS_TYPED_ARRAY_FLOAT64);
-            JS_FreeValue(raw_ctx, ab);
-            return ta;
-        }
+        case godot::Variant::PACKED_BYTE_ARRAY:
+        case godot::Variant::PACKED_INT32_ARRAY:
+        case godot::Variant::PACKED_INT64_ARRAY:
+        case godot::Variant::PACKED_FLOAT32_ARRAY:
+        case godot::Variant::PACKED_FLOAT64_ARRAY:
+            return ctx_impl->has_capability(godot::JSRuntime::CAP_TYPED_ARRAYS)
+                ? packed::encode(raw_ctx, val) : wrap_native_value(ctx_impl, val);
 
         case godot::Variant::ARRAY: {
             godot::Array arr = val;
-            JSValue js_arr = JS_NewArray(raw_ctx);
-            if (JS_IsException(js_arr)) return js_arr;
-            for (int64_t i = 0; i < arr.size(); ++i) {
-                JSValue elem = variant_to_js_impl(ctx_impl, arr[i], depth + 1, max_depth, visited);
-                if (JS_IsException(elem)) {
-                    JS_FreeValue(raw_ctx, js_arr);
-                    return JS_EXCEPTION;
-                }
-                JS_SetPropertyUint32(raw_ctx, js_arr, static_cast<uint32_t>(i), elem);
-            }
-            return js_arr;
+            const int64_t count = arr.size();
+            if (!reserve_entries(raw_ctx, remaining, count)) return JS_EXCEPTION;
+            return make_js_array(raw_ctx, static_cast<int>(count), [&](int i) {
+                if (i >= arr.size()) return JS_ThrowTypeError(raw_ctx, "Array changed during conversion");
+                return variant_to_js_impl(ctx_impl, arr[i], depth + 1, max_depth, remaining);
+            });
         }
 
         case godot::Variant::DICTIONARY: {
             godot::Dictionary dict = val;
+            if (!reserve_entries(raw_ctx, remaining, dict.size())) return JS_EXCEPTION;
             godot::Array keys = dict.keys();
             bool all_string_keys = true;
             for (int64_t i = 0; i < keys.size(); ++i) {
@@ -239,35 +198,50 @@ JSValue Marshaller::variant_to_js_impl(
                 JSValue obj = JS_NewObject(raw_ctx);
                 if (JS_IsException(obj)) return obj;
                 for (int64_t i = 0; i < keys.size(); ++i) {
-                    godot::StringName k(keys[i]);
-                    JSAtom atom = ctx_impl->get_atom(k);
-                    JSValue v = variant_to_js_impl(ctx_impl, dict[keys[i]], depth + 1, max_depth, visited);
+                    // Data keys are transient. Avoid retaining every key in the member cache.
+                    godot::CharString key = godot::String(keys[i]).utf8();
+                    JSValue v = variant_to_js_impl(ctx_impl, dict[keys[i]], depth + 1, max_depth, remaining);
                     if (JS_IsException(v)) {
                         JS_FreeValue(raw_ctx, obj);
                         return JS_EXCEPTION;
                     }
-                    JS_SetProperty(raw_ctx, obj, atom, v);
+                    JSAtom atom = JS_NewAtomLen(raw_ctx, key.get_data(), key.length());
+                    if (atom == JS_ATOM_NULL) {
+                        JS_FreeValue(raw_ctx, v);
+                        JS_FreeValue(raw_ctx, obj);
+                        return JS_EXCEPTION;
+                    }
+                    int status = JS_DefinePropertyValue(raw_ctx, obj, atom, v, JS_PROP_C_W_E | JS_PROP_THROW);
+                    JS_FreeAtom(raw_ctx, atom);
+                    if (status < 0) {
+                        JS_FreeValue(raw_ctx, obj);
+                        return JS_EXCEPTION;
+                    }
                 }
                 return obj;
             } else {
                 // Non-string keys -> JS Map
                 JSValue global = JS_GetGlobalObject(raw_ctx);
                 JSValue map_ctor = JS_GetPropertyStr(raw_ctx, global, "Map");
-                JSValue js_map = JS_CallConstructor(raw_ctx, map_ctor, 0, nullptr);
+                JSValue js_map = JS_IsException(map_ctor) ? JS_EXCEPTION : JS_CallConstructor(raw_ctx, map_ctor, 0, nullptr);
                 JS_FreeValue(raw_ctx, map_ctor);
                 JS_FreeValue(raw_ctx, global);
                 if (JS_IsException(js_map)) return js_map;
 
                 JSValue set_fn = JS_GetPropertyStr(raw_ctx, js_map, "set");
+                if (JS_IsException(set_fn)) {
+                    JS_FreeValue(raw_ctx, js_map);
+                    return JS_EXCEPTION;
+                }
                 for (int64_t i = 0; i < keys.size(); ++i) {
                     JSValue kv[2];
-                    kv[0] = variant_to_js_impl(ctx_impl, keys[i], depth + 1, max_depth, visited);
+                    kv[0] = variant_to_js_impl(ctx_impl, keys[i], depth + 1, max_depth, remaining);
                     if (JS_IsException(kv[0])) {
                         JS_FreeValue(raw_ctx, set_fn);
                         JS_FreeValue(raw_ctx, js_map);
                         return JS_EXCEPTION;
                     }
-                    kv[1] = variant_to_js_impl(ctx_impl, dict[keys[i]], depth + 1, max_depth, visited);
+                    kv[1] = variant_to_js_impl(ctx_impl, dict[keys[i]], depth + 1, max_depth, remaining);
                     if (JS_IsException(kv[1])) {
                         JS_FreeValue(raw_ctx, kv[0]);
                         JS_FreeValue(raw_ctx, set_fn);
@@ -277,6 +251,11 @@ JSValue Marshaller::variant_to_js_impl(
                     JSValue res = JS_Call(raw_ctx, set_fn, js_map, 2, kv);
                     JS_FreeValue(raw_ctx, kv[0]);
                     JS_FreeValue(raw_ctx, kv[1]);
+                    if (JS_IsException(res)) {
+                        JS_FreeValue(raw_ctx, set_fn);
+                        JS_FreeValue(raw_ctx, js_map);
+                        return JS_EXCEPTION;
+                    }
                     JS_FreeValue(raw_ctx, res);
                 }
                 JS_FreeValue(raw_ctx, set_fn);
@@ -334,6 +313,10 @@ JSValue Marshaller::variant_to_js_impl(
 }
 
 bool Marshaller::try_js_to_variant(JSContextImpl *ctx_impl, JSValueConst val, godot::Variant &out, int max_depth) {
+    if (max_depth >= 0 && JS_IsNumber(val)) {
+        out = decode_number(ctx_impl->raw_context(), val);
+        return !JS_HasException(ctx_impl->raw_context());
+    }
     ConversionState state;
     out = js_to_variant_impl(ctx_impl, val, 0, max_depth, state);
     return !JS_HasException(ctx_impl->raw_context());
@@ -346,7 +329,9 @@ godot::Variant Marshaller::js_to_variant_impl(
     int max_depth,
     ConversionState &state) {
     ::JSContext *raw_ctx = ctx_impl->raw_context();
-    if (JS_IsException(val) || depth > max_depth) {
+    if (JS_IsException(val)) return {};
+    if (depth > max_depth) {
+        JS_ThrowRangeError(raw_ctx, "Maximum conversion depth (%d) exceeded", max_depth);
         return {};
     }
 
@@ -374,14 +359,7 @@ godot::Variant Marshaller::js_to_variant_impl(
         }
         return {};
     }
-    if (JS_IsNumber(val)) {
-        double d = 0.0;
-        JS_ToFloat64(raw_ctx, &d, val);
-        if (std::isfinite(d) && std::floor(d) == d && d >= static_cast<double>(kMinSafeInt) && d <= static_cast<double>(kMaxSafeInt)) {
-            return static_cast<int64_t>(d);
-        }
-        return d;
-    }
+    if (JS_IsNumber(val)) return decode_number(raw_ctx, val);
     if (JS_IsString(val)) {
         size_t len = 0;
         const char *cstr = JS_ToCStringLen(raw_ctx, &len, val);
@@ -397,89 +375,21 @@ godot::Variant Marshaller::js_to_variant_impl(
         return godot::Variant();
     }
 
-    // 1. Builtin math types (Vector2, Vector3, Color)
-    godot::Variant builtin_out;
-    if (builtins::try_unwrap_builtin(ctx_impl, val, builtin_out) ||
-        try_unwrap_native_value(ctx_impl, val, builtin_out)) {
-        return builtin_out;
-    }
-
-    // 2. Wrapped Godot Object
-    godot::Object *gd_obj = nullptr;
-    if (try_unwrap_godot_object(ctx_impl, val, &gd_obj)) {
-        return gd_obj ? godot::Variant(gd_obj) : godot::Variant();
-    }
-
-    // 3. JS Function -> JSFunction proxy
-    if (JS_IsFunction(raw_ctx, val)) {
-        return godot::JSFunction::create(ctx_impl->shared_from_this(), val);
-    }
-
-    // 4. JS Promise -> JSPromise proxy
-    if (JS_PromiseState(raw_ctx, val) != JS_PROMISE_NOT_A_PROMISE) {
-        return godot::JSPromise::create(ctx_impl->shared_from_this(), val);
-    }
-
+    // Binary inputs have an intrinsic brand. Avoid the host-wrapper and proxy
+    // probes before copying a batch, including views with nonzero offsets.
     const int array_type = JS_GetTypedArrayType(val);
-    if (array_type >= 0) {
-        size_t offset = 0;
-        size_t length = 0;
-        JSValue buffer = JS_GetTypedArrayBuffer(raw_ctx, val, &offset, &length, nullptr);
-        if (JS_IsException(buffer)) {
-            return {};
-        }
-
-        size_t size = 0;
-        const uint8_t *data = JS_GetArrayBuffer(raw_ctx, &size, buffer);
-        godot::Variant out;
-        if (offset > size || length > size - offset || (!data && JS_HasException(raw_ctx))) {
-            if (!JS_HasException(raw_ctx)) {
-                JS_ThrowTypeError(raw_ctx, "TypedArray buffer is out of bounds");
-            }
-        } else {
-            const uint8_t *src = length > 0 ? data + offset : nullptr;
-            switch (array_type) {
-                case JS_TYPED_ARRAY_INT32:
-                    out = copy_packed_array<godot::PackedInt32Array>(raw_ctx, src, length, sizeof(int32_t));
-                    break;
-                case JS_TYPED_ARRAY_BIG_INT64:
-                    out = copy_packed_array<godot::PackedInt64Array>(raw_ctx, src, length, sizeof(int64_t));
-                    break;
-                case JS_TYPED_ARRAY_FLOAT32:
-                    out = copy_packed_array<godot::PackedFloat32Array>(raw_ctx, src, length, sizeof(float));
-                    break;
-                case JS_TYPED_ARRAY_FLOAT64:
-                    out = copy_packed_array<godot::PackedFloat64Array>(raw_ctx, src, length, sizeof(double));
-                    break;
-                default:
-                    out = copy_packed_array<godot::PackedByteArray>(raw_ctx, src, length, 1);
-                    break;
-            }
-        }
-        JS_FreeValue(raw_ctx, buffer);
-        return out;
-    }
-
-    if (JS_IsArrayBuffer(val)) {
-        size_t size = 0;
-        const uint8_t *data = JS_GetArrayBuffer(raw_ctx, &size, val);
-        if (JS_HasException(raw_ctx)) {
-            return {};
-        }
-        return copy_packed_array<godot::PackedByteArray>(raw_ctx, data, size, 1);
+    if (array_type >= 0 || JS_IsArrayBuffer(val)) {
+        return packed::decode(raw_ctx, val, array_type);
     }
 
     if (JS_IsArray(val)) {
         godot::Array out;
         void *ptr = JS_VALUE_GET_PTR(val);
-        if (!state.visited.insert(ptr).second) {
+        if (!state.enter(ptr)) {
             return out;
         }
-        JSValue length = JS_GetPropertyStr(raw_ctx, val, "length");
-        uint32_t count = 0;
-        const bool valid_length = !JS_IsException(length) && JS_ToUint32(raw_ctx, &count, length) == 0;
-        JS_FreeValue(raw_ctx, length);
-        if (valid_length && reserve_entries(raw_ctx, state.remaining_entries, count)) {
+        int64_t count = 0;
+        if (JS_GetLength(raw_ctx, val, &count) == 0 && reserve_entries(raw_ctx, state.remaining_entries, count)) {
             if (out.resize(count) != godot::OK) {
                 JS_ThrowOutOfMemory(raw_ctx);
             } else {
@@ -490,18 +400,41 @@ godot::Variant Marshaller::js_to_variant_impl(
                     if (JS_HasException(raw_ctx)) {
                         break;
                     }
-                    out[i] = converted;
+                    out[i] = std::move(converted);
                 }
             }
         }
-        state.visited.erase(ptr);
+        state.leave(ptr);
         return out;
+    }
+
+    // Host wrappers
+    godot::Variant builtin_out;
+    if (builtins::try_unwrap_builtin(ctx_impl, val, builtin_out) ||
+        try_unwrap_native_value(ctx_impl, val, builtin_out)) {
+        return builtin_out;
+    }
+
+    // Wrapped Godot Object
+    godot::Object *gd_obj = nullptr;
+    if (try_unwrap_godot_object(ctx_impl, val, &gd_obj)) {
+        return gd_obj ? godot::Variant(gd_obj) : godot::Variant();
+    }
+
+    // JS Function -> JSFunction proxy
+    if (JS_IsFunction(raw_ctx, val)) {
+        return godot::JSFunction::create(ctx_impl->shared_from_this(), val);
+    }
+
+    // JS Promise -> JSPromise proxy
+    if (JS_PromiseState(raw_ctx, val) != JS_PROMISE_NOT_A_PROMISE) {
+        return godot::JSPromise::create(ctx_impl->shared_from_this(), val);
     }
 
     if (JS_IsMap(val)) {
         godot::Dictionary out;
         void *ptr = JS_VALUE_GET_PTR(val);
-        if (!state.visited.insert(ptr).second) {
+        if (!state.enter(ptr)) {
             return out;
         }
         JSValue entries = JS_GetPropertyStr(raw_ctx, val, "entries");
@@ -542,7 +475,7 @@ godot::Variant Marshaller::js_to_variant_impl(
             JS_FreeValue(raw_ctx, next);
             JS_FreeValue(raw_ctx, iter);
         }
-        state.visited.erase(ptr);
+        state.leave(ptr);
         return out;
     }
 
@@ -559,7 +492,7 @@ godot::Dictionary Marshaller::convert_object(
     JSContextImpl *ctx_impl, JSValueConst obj, int depth, int max_depth, ConversionState &state) {
     godot::Dictionary out;
     void *ptr = JS_VALUE_GET_PTR(obj);
-    if (!state.visited.insert(ptr).second) {
+    if (!state.enter(ptr)) {
         return out;
     }
     ::JSContext *ctx = ctx_impl->raw_context();
@@ -585,7 +518,7 @@ godot::Dictionary Marshaller::convert_object(
         }
         JS_FreePropertyEnum(ctx, props, count);
     }
-    state.visited.erase(ptr);
+    state.leave(ptr);
     return out;
 }
 

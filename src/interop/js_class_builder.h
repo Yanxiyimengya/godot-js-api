@@ -1,7 +1,6 @@
 #pragma once
 
 #include <memory>
-#include <unordered_map>
 
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/classes/script.hpp>
@@ -12,25 +11,12 @@
 
 #include <quickjs.h>
 
-#include "core/js_context.h"
-
 namespace gdjs {
 
 struct RuntimeClassIDs;
 
-struct CustomPropertyDef {
-    godot::Callable getter;
-    godot::Callable setter;
-};
-
-struct CustomClassDescriptor {
-    godot::StringName class_name;
-    godot::Callable constructor;
-    std::unordered_map<godot::StringName, godot::Callable, StringNameHash> methods;
-    std::unordered_map<godot::StringName, CustomPropertyDef, StringNameHash> properties;
-    std::unordered_map<godot::StringName, godot::Callable, StringNameHash> static_methods;
-    std::unordered_map<godot::StringName, godot::Variant, StringNameHash> constants;
-};
+class JSContextImpl;
+struct CustomClassDescriptor;
 
 void register_custom_class_on_runtime(::JSRuntime *raw_rt, const RuntimeClassIDs &ids);
 

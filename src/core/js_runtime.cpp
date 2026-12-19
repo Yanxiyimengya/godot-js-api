@@ -11,7 +11,6 @@
 #include "builtins/builtin_types.h"
 #include "core/js_context.h"
 #include "host/timers.h"
-#include "interop/callable_bridge.h"
 #include "interop/js_class_builder.h"
 #include "interop/native_value.h"
 #include "interop/object_wrapper.h"
@@ -40,7 +39,6 @@ JSRuntimeImpl::JSRuntimeImpl(godot::JSRuntime *owner_godot_obj, bool exclusive)
     // Allocate all runtime-scoped JSClassIDs once.
     JS_NewClassID(raw_rt_, &class_ids_.godot_object);
     JS_NewClassID(raw_rt_, &class_ids_.custom_class);
-    JS_NewClassID(raw_rt_, &class_ids_.callable_data);
     JS_NewClassID(raw_rt_, &class_ids_.synthetic_module_private);
     JS_NewClassID(raw_rt_, &class_ids_.native_value);
     JS_NewClassID(raw_rt_, &class_ids_.builtin_vector2);
@@ -61,7 +59,6 @@ JSRuntimeImpl::JSRuntimeImpl(godot::JSRuntime *owner_godot_obj, bool exclusive)
 
     // Register class definitions & module loader on the runtime.
     builtins::register_classes_on_runtime(raw_rt_, class_ids_);
-    register_callable_class_on_runtime(raw_rt_, class_ids_);
     register_native_value_class(raw_rt_, class_ids_.native_value);
     register_object_wrapper_class_on_runtime(raw_rt_, class_ids_);
     register_custom_class_on_runtime(raw_rt_, class_ids_);
@@ -147,6 +144,7 @@ void JSRuntimeImpl::schedule_context_dispose(std::shared_ptr<JSContextImpl> ctx_
     std::lock_guard<std::mutex> lock(pending_dispose_mutex_);
     if (accepting_context_disposals_) {
         pending_dispose_contexts_.push_back(std::move(ctx_impl));
+        has_pending_disposals_.store(true, std::memory_order_release);
     }
 }
 
@@ -154,11 +152,14 @@ void JSRuntimeImpl::flush_pending_disposals() {
     if (!thread_guard_.is_owner_thread() || budget_.entry_depth > 0 || processing_disposals_) {
         return;
     }
+    // Most outer calls have no work. Publish and reset the hint under the queue lock.
+    if (!is_disposed() && !has_pending_disposals_.load(std::memory_order_acquire)) return;
     processing_disposals_ = true;
     std::vector<std::shared_ptr<JSContextImpl>> to_dispose;
     {
         std::lock_guard<std::mutex> lock(pending_dispose_mutex_);
         to_dispose.swap(pending_dispose_contexts_);
+        has_pending_disposals_.store(false, std::memory_order_release);
     }
     for (auto &ctx_impl : to_dispose) {
         if (ctx_impl) {
@@ -343,22 +344,16 @@ godot::Dictionary JSRuntimeImpl::get_execution_stats() const {
     stats["running"] = budget_.entry_depth > 0;
     stats["tainted"] = tainted_;
     stats["context_count"] = static_cast<int64_t>(contexts_.size());
-    int64_t handles = 0;
-    int64_t wrappers = 0;
-    int64_t modules = 0;
-    int64_t signal_connections = 0;
+    ContextStats totals;
     for (const auto &weak_context : contexts_) {
-        if (auto context = weak_context.lock()) {
-            handles += static_cast<int64_t>(context->handle_registry().count());
-            wrappers += static_cast<int64_t>(context->object_wrapper_count());
-            modules += static_cast<int64_t>(context->registered_module_count());
-            signal_connections += static_cast<int64_t>(context->signal_connection_count());
-        }
+        if (auto context = weak_context.lock()) context->accumulate_stats(totals);
     }
-    stats["tracked_handles"] = handles;
-    stats["object_wrappers"] = wrappers;
-    stats["registered_modules"] = modules;
-    stats["signal_connections"] = signal_connections;
+    stats["tracked_handles"] = totals.handles;
+    stats["cached_names"] = totals.names;
+    stats["cached_members"] = totals.members;
+    stats["object_wrappers"] = totals.wrappers;
+    stats["registered_modules"] = totals.modules;
+    stats["signal_connections"] = totals.connections;
     stats["pending_timers"] = static_cast<int64_t>(timer_manager_->pending_count());
     stats["timer_queue_entries"] = static_cast<int64_t>(timer_manager_->queued_count());
     stats["has_pending_jobs"] = !is_disposed() && raw_rt_ && JS_IsJobPending(raw_rt_);
@@ -400,6 +395,7 @@ void JSRuntimeImpl::finalize_dispose() {
         std::lock_guard<std::mutex> lock(pending_dispose_mutex_);
         accepting_context_disposals_ = false;
         pending.swap(pending_dispose_contexts_);
+        has_pending_disposals_.store(false, std::memory_order_release);
         for (const auto &weak_context : contexts_) {
             if (auto context = weak_context.lock()) {
                 pending.push_back(std::move(context));

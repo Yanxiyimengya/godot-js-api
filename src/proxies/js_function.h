@@ -15,6 +15,8 @@ namespace gdjs {
 class JSContextImpl;
 }
 
+namespace gdjs { struct Arguments; enum class CallKind; }
+
 namespace godot {
 
 class JSContext;
@@ -42,7 +44,7 @@ protected:
     static void _bind_methods();
 
 private:
-    Variant call_internal(JSValueConst this_val, const Variant *const *args, int argc);
+    Variant call_internal(gdjs::Arguments args, gdjs::CallKind kind, const Variant *receiver = nullptr);
     void release_handle();
 
     std::weak_ptr<gdjs::JSContextImpl> ctx_impl_weak_;

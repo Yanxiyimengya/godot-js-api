@@ -3,6 +3,7 @@
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/array.hpp>
 
+#include "invoke/js_invoker.h"
 #include "core/execution_scope.h"
 #include "core/js_context.h"
 #include "core/js_error.h"
@@ -15,28 +16,16 @@ namespace {
 
 struct CallableDataOpaque {
     godot::Callable callable;
-    JSRuntimeImpl *rt_impl = nullptr;
+    JSRuntimeImpl *runtime; // Owns the QuickJS heap and outlives all of its closures.
 };
 
-void callable_data_finalizer(::JSRuntime * /*rt*/, JSValue val) {
-    auto *opaque = static_cast<CallableDataOpaque *>(JS_GetOpaque(val, 0));
-    // Note: JS_GetOpaque requires class_id; we retrieve runtime opaque to fetch callable_data class_id.
-    (void)opaque;
-}
-
-void callable_data_finalizer_rt(::JSRuntime *rt, JSValue val) {
-    auto *rt_impl = static_cast<JSRuntimeImpl *>(JS_GetRuntimeOpaque(rt));
-    if (!rt_impl) {
-        return;
-    }
-    auto *opaque = static_cast<CallableDataOpaque *>(JS_GetOpaque(val, rt_impl->class_ids().callable_data));
-    if (!opaque) {
-        return;
-    }
-    // Queue Godot Callable (as Variant) to deferred release queue to prevent GC finalizer reentrancy!
-    rt_impl->deferred_queue().enqueue_variant(godot::Variant(opaque->callable));
+void callable_data_finalizer(void *data) {
+    auto *opaque = static_cast<CallableDataOpaque *>(data);
+    auto *runtime = opaque->runtime;
+    // Keep the last Godot reference alive until outside QuickJS GC.
+    runtime->deferred_queue().enqueue_variant(godot::Variant(opaque->callable));
     opaque->~CallableDataOpaque();
-    js_free_rt(rt, opaque);
+    js_free_rt(runtime->raw_runtime(), opaque);
 }
 
 JSValue js_call_godot_callable(
@@ -45,33 +34,34 @@ JSValue js_call_godot_callable(
     int argc,
     JSValueConst *argv,
     int /*magic*/,
-    JSValue *func_data) {
+    void *data) {
     auto *ctx_impl = static_cast<JSContextImpl *>(JS_GetContextOpaque(ctx));
     if (!ctx_impl || ctx_impl->is_disposed()) {
         return JS_ThrowInternalError(ctx, "JSContext is disposed");
     }
-    auto *rt_impl = ctx_impl->runtime_impl().get();
-    auto *opaque = static_cast<CallableDataOpaque *>(JS_GetOpaque(func_data[0], rt_impl->class_ids().callable_data));
+    auto *opaque = static_cast<CallableDataOpaque *>(data);
     if (!opaque || !opaque->callable.is_valid()) {
         return JS_ThrowReferenceError(ctx, "Underlying Godot Callable is invalid");
     }
 
-    godot::Array gd_args;
-    if (gd_args.resize(argc) != godot::OK) {
-        return JS_ThrowOutOfMemory(ctx);
-    }
-    for (int i = 0; i < argc; ++i) {
+    godot::Variant ret;
+    if (argc == 0) {
+        ret = opaque->callable.call();
+    } else if (argc == 1) {
+        // Packed batches normally arrive as one argument. Avoid a temporary Godot Array.
         godot::Variant arg;
-        if (!Marshaller::try_js_to_variant(ctx_impl, argv[i], arg)) {
-            return JS_EXCEPTION;
+        if (!Marshaller::try_js_to_variant(ctx_impl, argv[0], arg)) return JS_EXCEPTION;
+        if (ctx_impl->is_disposed()) return JS_ThrowInternalError(ctx, "JSContext is disposed");
+        ret = opaque->callable.call(arg);
+    } else {
+        godot::Array args;
+        if (args.resize(argc) != godot::OK) return JS_ThrowOutOfMemory(ctx);
+        for (int i = 0; i < argc; ++i) {
+            if (!Marshaller::try_js_to_variant(ctx_impl, argv[i], args[i])) return JS_EXCEPTION;
         }
-        gd_args[i] = arg;
+        if (ctx_impl->is_disposed()) return JS_ThrowInternalError(ctx, "JSContext is disposed");
+        ret = opaque->callable.callv(args);
     }
-    if (ctx_impl->is_disposed()) {
-        return JS_ThrowInternalError(ctx, "JSContext is disposed");
-    }
-
-    godot::Variant ret = opaque->callable.callv(gd_args);
     if (ret.get_type() == godot::Variant::OBJECT) {
         godot::Object *obj = ret;
         if (auto *err = godot::Object::cast_to<godot::JSError>(obj)) {
@@ -158,55 +148,8 @@ public:
             return;
         }
 
-        ::JSContext *raw_ctx = ctx_impl->raw_context();
-        constexpr int kInlineArgs = 8;
-        JSValue inline_argv[kInlineArgs];
-        std::vector<JSValue> heap_argv;
-        JSValue *argv = inline_argv;
-        if (p_argcount > kInlineArgs) {
-            heap_argv.resize(static_cast<size_t>(p_argcount), JS_UNDEFINED);
-            argv = heap_argv.data();
-        }
-
-        godot::Ref<godot::JSError> err;
-        godot::Variant out;
-        {
-            JSExecutionScope scope(ctx_impl->runtime_impl(), true);
-            for (int i = 0; i < p_argcount; ++i) {
-                argv[i] = Marshaller::variant_to_js(ctx_impl.get(), *p_arguments[i]);
-                if (JS_IsException(argv[i])) {
-                    for (int j = 0; j < i; ++j) {
-                        JS_FreeValue(raw_ctx, argv[j]);
-                    }
-                    auto err = extract_js_error(raw_ctx, godot::JSError::SECURITY_ERROR, scope.did_time_out());
-                    ctx_impl->emit_error(err);
-                    r_call_error.error = GDEXTENSION_CALL_OK;
-                    r_return_value = err;
-                    return;
-                }
-            }
-            JSValue res = JS_Call(raw_ctx, raw_value(), JS_UNDEFINED, p_argcount, argv);
-            for (int i = 0; i < p_argcount; ++i) {
-                JS_FreeValue(raw_ctx, argv[i]);
-            }
-            bool converted = !JS_IsException(res) && Marshaller::try_js_to_variant(ctx_impl.get(), res, out);
-            JS_FreeValue(raw_ctx, res);
-            if (!converted || scope.did_time_out()) {
-                err = extract_js_error(raw_ctx, godot::JSError::RUNTIME_ERROR, scope.did_time_out());
-            }
-        }
-
         r_call_error.error = GDEXTENSION_CALL_OK;
-        if (err.is_valid()) {
-            if (err->get_code() == godot::JSError::MEMORY_ERROR || err->get_code() == godot::JSError::TIMEOUT_ERROR) {
-                ctx_impl->runtime_impl()->mark_tainted();
-            }
-            ctx_impl->emit_error(err);
-            r_return_value = err;
-            return;
-        }
-
-        r_return_value = out;
+        r_return_value = invoke_js(*ctx_impl, raw_value(), {p_arguments, p_argcount});
     }
 
 private:
@@ -233,32 +176,14 @@ private:
 
 } // namespace
 
-void register_callable_class_on_runtime(::JSRuntime *raw_rt, const RuntimeClassIDs &ids) {
-    JSClassDef def{};
-    def.class_name = "GodotCallableData";
-    def.finalizer = &callable_data_finalizer_rt;
-    JS_NewClass(raw_rt, ids.callable_data, &def);
-}
-
 JSValue wrap_godot_callable(JSContextImpl *ctx_impl, const godot::Callable &callable) {
-    ::JSContext *raw_ctx = ctx_impl->raw_context();
-    auto *rt_impl = ctx_impl->runtime_impl().get();
-
-    JSValue data_obj = JS_NewObjectClass(raw_ctx, rt_impl->class_ids().callable_data);
-    if (JS_IsException(data_obj)) {
-        return data_obj;
-    }
-
-    void *mem = js_malloc(raw_ctx, sizeof(CallableDataOpaque));
-    if (!mem) {
-        JS_FreeValue(raw_ctx, data_obj);
-        return JS_ThrowOutOfMemory(raw_ctx);
-    }
-    auto *opaque = new (mem) CallableDataOpaque{callable, rt_impl};
-    JS_SetOpaque(data_obj, opaque);
-
-    JSValue fn = JS_NewCFunctionData(raw_ctx, &js_call_godot_callable, 0, 0, 1, &data_obj);
-    JS_FreeValue(raw_ctx, data_obj);
+    auto *ctx = ctx_impl->raw_context();
+    void *memory = js_malloc(ctx, sizeof(CallableDataOpaque));
+    if (!memory) return JS_EXCEPTION;
+    auto *data = new (memory) CallableDataOpaque{callable, ctx_impl->runtime_impl().get()};
+    // Use the built-in empty name. No separate QuickJS carrier object or class ID.
+    JSValue fn = JS_NewCClosure(ctx, js_call_godot_callable, nullptr, callable_data_finalizer, 0, 0, data);
+    if (JS_IsException(fn)) callable_data_finalizer(data);
     return fn;
 }
 

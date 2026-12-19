@@ -18,9 +18,11 @@
 | `RID`, `Signal`, `Projection` | [GodotValue](../reference/GodotValue.md) | Preserves original type and supported operations. |
 | Vectors, Rects, Color, Quaternion, Transforms, Plane, AABB | Matching Math Value Wrappers | Preserves original type. See [Class Reference](../reference/index.md) for constructors and methods. |
 | `Object`, `Node`, `RefCounted` | Godot Object Proxy | Operates on the underlying object; valid proxies unwrap back to the same Godot object. |
-| `Callable` | Callable Wrapper | Invocable from JS; unwraps back to the original `Callable`. |
+| `Callable` | Callable Wrapper | Invocable from JS. A function returned to Godot becomes a JSFunction. Use to_callable() for a callback. |
 | [JSFunction](../reference/JSFunction.md) | JS Function | Wrapped as a context-bound proxy. Call `to_callable()` in GDScript to obtain a native `Callable`. |
 | [JSPromise](../reference/JSPromise.md) | JS `Promise` | Preserves owning context and settlement state. |
 | [JSObject](../reference/JSObject.md) | JS Class Instances, Module Namespaces, etc. | Preserves object identity. Call `to_dictionary()` or `to_array()` to take a container snapshot. |
 
 When `CAP_TYPED_ARRAYS` is disabled, numeric Godot `Packed*Array` types also use [GodotValue](../reference/GodotValue.md). Array and Dictionary conversions copy containers. To pass data across contexts, represent it as plain Godot-convertible values before passing it to the target context.
+
+The default conversion depth limit is 32 in both directions. Arrays and dictionaries share a limit of 1,048,576 entries per top-level value. Exceeding either limit raises a RangeError. The set_global method returns false and reports the error by signal. Numeric packed arrays use a separate copying path for bulk data.

@@ -174,6 +174,8 @@ Returns whether the runtime is currently paused.
 
 Reads timing, timeout, context, handle, queue, and event counters. `os_events_executed` is the count of successfully dispatched `os` events.
 
+The cached_names and cached_members fields sum current name and resolved member counts across contexts. Dictionary data keys do not populate the name cache.
+
 ### get_memory_usage {#method-7}
 
 `get_memory_usage() → Dictionary`

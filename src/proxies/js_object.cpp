@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <godot_cpp/core/class_db.hpp>
 
+#include "invoke/js_invoker.h"
 #include "core/execution_scope.h"
 #include "core/js_context.h"
 #include "core/js_error.h"
@@ -76,7 +77,7 @@ Variant JSObject::get_property(const StringName &p_name) {
         return JSError::create(JSError::INVALID_STATE, "JSObject.get_property called from non-owner thread", "ThreadError");
     }
     ::JSContext *raw_ctx = ctx_impl->raw_context();
-    JSAtom atom = ctx_impl->get_atom(p_name);
+    JSAtom atom = ctx_impl->bindings().get_atom(p_name);
     Variant out;
     Ref<JSError> err;
     {
@@ -108,7 +109,7 @@ bool JSObject::set_property(const StringName &p_name, const Variant &p_value) {
         return false;
     }
     ::JSContext *raw_ctx = ctx_impl->raw_context();
-    JSAtom atom = ctx_impl->get_atom(p_name);
+    JSAtom atom = ctx_impl->bindings().get_atom(p_name);
     int res = -1;
     Ref<JSError> err;
     {
@@ -135,7 +136,7 @@ bool JSObject::has_property(const StringName &p_name) {
     if (!ctx_impl || ctx_impl->is_disposed() || !is_handle_valid() || !ctx_impl->check_owner_thread()) {
         return false;
     }
-    JSAtom atom = ctx_impl->get_atom(p_name);
+    JSAtom atom = ctx_impl->bindings().get_atom(p_name);
     gdjs::JSExecutionScope scope(ctx_impl->runtime_impl(), true);
     int res = JS_HasProperty(ctx_impl->raw_context(), raw_value(), atom);
     return !report_query_failure(*ctx_impl, res < 0, scope.did_time_out()) && res == 1;
@@ -146,7 +147,7 @@ bool JSObject::delete_property(const StringName &p_name) {
     if (!ctx_impl || ctx_impl->is_disposed() || !is_handle_valid() || !ctx_impl->check_owner_thread()) {
         return false;
     }
-    JSAtom atom = ctx_impl->get_atom(p_name);
+    JSAtom atom = ctx_impl->bindings().get_atom(p_name);
     gdjs::JSExecutionScope scope(ctx_impl->runtime_impl(), true);
     int res = JS_DeleteProperty(ctx_impl->raw_context(), raw_value(), atom, 0);
     return !report_query_failure(*ctx_impl, res < 0, scope.did_time_out()) && res == 1;
@@ -187,67 +188,7 @@ Variant JSObject::call_method(const StringName &p_method_name, const Array &p_ar
         return JSError::create(JSError::INVALID_STATE, "JSObject.call_method called from non-owner thread", "ThreadError");
     }
 
-    ::JSContext *raw_ctx = ctx_impl->raw_context();
-    JSAtom atom = ctx_impl->get_atom(p_method_name);
-    Variant out;
-    Ref<JSError> err;
-
-    {
-        gdjs::JSExecutionScope scope(ctx_impl->runtime_impl(), true);
-        JSValue fn = JS_GetProperty(raw_ctx, raw_value(), atom);
-        if (JS_IsException(fn)) {
-            err = gdjs::extract_js_error(raw_ctx, JSError::RUNTIME_ERROR, scope.did_time_out());
-        } else if (!JS_IsFunction(raw_ctx, fn)) {
-            JS_FreeValue(raw_ctx, fn);
-            err = JSError::create(JSError::RUNTIME_ERROR, "Property '" + String(p_method_name) + "' is not a function", "TypeError");
-        } else {
-            int argc = static_cast<int>(p_args.size());
-            constexpr int kInline = 8;
-            JSValue inline_argv[kInline];
-            std::vector<JSValue> heap_argv;
-            JSValue *argv = inline_argv;
-            if (argc > kInline) {
-                heap_argv.resize(static_cast<size_t>(argc), JS_UNDEFINED);
-                argv = heap_argv.data();
-            }
-
-            bool arg_ok = true;
-            for (int i = 0; i < argc; ++i) {
-                argv[i] = gdjs::Marshaller::variant_to_js(ctx_impl.get(), p_args[i]);
-                if (JS_IsException(argv[i])) {
-                    for (int j = 0; j < i; ++j) JS_FreeValue(raw_ctx, argv[j]);
-                    err = gdjs::extract_js_error(raw_ctx, JSError::SECURITY_ERROR, scope.did_time_out());
-                    arg_ok = false;
-                    break;
-                }
-            }
-
-            if (arg_ok) {
-                JSValue res = JS_Call(raw_ctx, fn, raw_value(), argc, argv);
-                for (int i = 0; i < argc; ++i) JS_FreeValue(raw_ctx, argv[i]);
-                if (JS_IsException(res)) {
-                    err = gdjs::extract_js_error(raw_ctx, JSError::RUNTIME_ERROR, scope.did_time_out());
-                } else {
-                    const bool converted = gdjs::Marshaller::try_js_to_variant(ctx_impl.get(), res, out);
-                    JS_FreeValue(raw_ctx, res);
-                    if (!converted || scope.did_time_out()) {
-                        err = gdjs::extract_js_error(raw_ctx, JSError::RUNTIME_ERROR, scope.did_time_out());
-                    }
-                }
-            }
-            JS_FreeValue(raw_ctx, fn);
-        }
-    }
-
-    if (err.is_valid()) {
-        if (err->get_code() == JSError::MEMORY_ERROR || err->get_code() == JSError::TIMEOUT_ERROR) {
-            ctx_impl->runtime_impl()->mark_tainted();
-        }
-        ctx_impl->emit_error(err);
-        return err;
-    }
-
-    return out;
+    return gdjs::invoke_method(*ctx_impl, raw_value(), p_method_name, gdjs::Arguments(p_args));
 }
 
 bool JSObject::is_array() const {

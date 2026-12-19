@@ -42,7 +42,8 @@ JSExecutionScope::~JSExecutionScope() {
 }
 
 void JSExecutionScope::drain_jobs() {
-    if (rt_impl_ && rt_impl_->budget().entry_depth == 1 && rt_impl_->can_auto_drain()) {
+    if (rt_impl_ && rt_impl_->budget().entry_depth == 1 && rt_impl_->can_auto_drain() &&
+        rt_impl_->raw_runtime() && JS_IsJobPending(rt_impl_->raw_runtime())) {
         rt_impl_->drain_pending_jobs();
     }
 }

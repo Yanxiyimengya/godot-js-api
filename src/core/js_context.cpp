@@ -1,6 +1,5 @@
 #include "core/js_context.h"
 
-#include <algorithm>
 #include <quickjs-libc.h>
 #include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -9,6 +8,9 @@
 #include "builtins/builtin_types.h"
 #include "host/console.h"
 #include "host/timers.h"
+#include "interop/class_registry.h"
+#include "interop/signal_connections.h"
+#include "modules/module_registry.h"
 #include "interop/js_class_builder.h"
 #include "interop/marshaller.h"
 #include "interop/object_wrapper.h"
@@ -23,13 +25,33 @@ void install_godot_namespace(::JSContext *ctx);
 
 namespace gdjs {
 
+struct JSContextImpl::Resources {
+    ClassRegistry classes;
+    ModuleRegistry modules;
+    SignalConnections connections;
+};
+
+ClassRegistry &JSContextImpl::classes() noexcept { return resources_->classes; }
+ModuleRegistry &JSContextImpl::modules() noexcept { return resources_->modules; }
+SignalConnections &JSContextImpl::connections() noexcept { return resources_->connections; }
+
+void JSContextImpl::accumulate_stats(ContextStats &stats) const {
+    stats.handles += handle_registry_.count();
+    stats.names += bindings_.cached_name_count();
+    stats.members += bindings_.cached_member_count();
+    stats.wrappers += bindings_.object_wrapper_count();
+    stats.modules += resources_->modules.size();
+    stats.connections += resources_->connections.size();
+}
+
 JSContextImpl::JSContextImpl(
     godot::JSContext *owner_godot_obj,
     std::shared_ptr<JSRuntimeImpl> rt_impl,
     uint32_t capabilities)
     : owner_godot_obj_(owner_godot_obj),
       rt_impl_(std::move(rt_impl)),
-      capabilities_(capabilities) {
+      capabilities_(capabilities),
+      resources_(std::make_unique<Resources>()) {
     if (!rt_impl_ || rt_impl_->is_disposed() || !rt_impl_->raw_runtime()) {
         dispose_requested_.store(true, std::memory_order_release);
         finalized_ = true;
@@ -51,6 +73,7 @@ JSContextImpl::~JSContextImpl() {
 
 void JSContextImpl::init_intrinsics(uint32_t capabilities) {
     JS_AddIntrinsicBaseObjects(raw_ctx_);
+    bindings_.initialize(raw_ctx_);
     JS_AddIntrinsicEval(raw_ctx_);
     JS_AddIntrinsicJSON(raw_ctx_);
     JS_AddIntrinsicPromise(raw_ctx_);
@@ -79,203 +102,6 @@ void JSContextImpl::init_intrinsics(uint32_t capabilities) {
     if (capabilities & godot::JSRuntime::CAP_CONSOLE) {
         install_console(this);
     }
-}
-
-void JSContextImpl::set_excluded_members(const godot::PackedStringArray &members) {
-    excluded_members_.clear();
-    for (int64_t i = 0; i < members.size(); ++i) {
-        excluded_members_.insert(godot::StringName(members[i]));
-    }
-    invalidate_resolved_members();
-}
-
-JSAtom JSContextImpl::get_atom(const godot::StringName &name) {
-    auto it = atom_cache_.find(name);
-    if (it != atom_cache_.end()) {
-        return it->second;
-    }
-    godot::CharString utf8 = godot::String(name).utf8();
-    JSAtom atom = JS_NewAtomLen(raw_ctx_, utf8.get_data(), static_cast<size_t>(utf8.length()));
-    atom_cache_.emplace(name, atom);
-    if (atom_to_sn_cache_.find(atom) == atom_to_sn_cache_.end()) {
-        atom_to_sn_cache_.emplace(JS_DupAtom(raw_ctx_, atom), name);
-    }
-    return atom;
-}
-
-const godot::StringName *JSContextImpl::get_string_name(JSAtom atom) {
-    auto it = atom_to_sn_cache_.find(atom);
-    if (it != atom_to_sn_cache_.end()) {
-        return &it->second;
-    }
-
-    // Check if atom is a Symbol (never cache symbols).
-    JSValue atom_val = JS_AtomToValue(raw_ctx_, atom);
-    bool is_sym = JS_IsSymbol(atom_val);
-    JS_FreeValue(raw_ctx_, atom_val);
-    if (is_sym) {
-        return nullptr;
-    }
-
-    const char *cstr = JS_AtomToCString(raw_ctx_, atom);
-    if (!cstr) {
-        return nullptr;
-    }
-    godot::StringName sn(godot::String::utf8(cstr));
-    JS_FreeCString(raw_ctx_, cstr);
-
-    JSAtom dup_atom = JS_DupAtom(raw_ctx_, atom);
-    auto [inserted_it, _] = atom_to_sn_cache_.emplace(dup_atom, std::move(sn));
-    return &inserted_it->second;
-}
-
-uint32_t JSContextImpl::get_or_assign_object_type_id(const godot::StringName &class_name, uint64_t script_id) {
-    ObjectTypeKey key{class_name, script_id};
-    auto it = object_type_ids_.find(key);
-    if (it != object_type_ids_.end()) {
-        return it->second;
-    }
-    uint32_t id = next_object_type_id_++;
-    object_type_ids_.emplace(std::move(key), id);
-    return id;
-}
-
-const JSContextImpl::ResolvedMemberEntry *JSContextImpl::find_resolved_member(uint32_t type_id, JSAtom atom) const {
-    uint64_t key = (static_cast<uint64_t>(type_id) << 32) | static_cast<uint64_t>(atom);
-    auto it = resolved_member_cache_.find(key);
-    return it != resolved_member_cache_.end() ? &it->second : nullptr;
-}
-
-const JSContextImpl::ResolvedMemberEntry &JSContextImpl::cache_resolved_member(
-    uint32_t type_id,
-    JSAtom atom,
-    const ResolvedMemberEntry &entry) {
-    uint64_t key = (static_cast<uint64_t>(type_id) << 32) | static_cast<uint64_t>(atom);
-    auto [it, _] = resolved_member_cache_.insert_or_assign(key, entry);
-    return it->second;
-}
-
-JSValue JSContextImpl::get_or_create_method_trampoline(
-    JSAtom atom,
-    const godot::StringName &method_name,
-    JSCFunctionMagic *magic_cb,
-    JSCFunctionData *fallback_cb) {
-    auto it = method_trampoline_cache_.find(atom);
-    if (it != method_trampoline_cache_.end()) {
-        return it->second; // borrowed reference; caller calls JS_DupValue when returning to JS
-    }
-
-    JSValue fn = JS_UNDEFINED;
-    if (cached_method_names_.size() < 32767) {
-        int slot_id = static_cast<int>(cached_method_names_.size());
-        cached_method_names_.push_back(method_name);
-        godot::CharString name_utf8 = godot::String(method_name).utf8();
-        fn = JS_NewCFunctionMagic(raw_ctx_, magic_cb, name_utf8.get_data(), 0, JS_CFUNC_generic_magic, slot_id);
-    } else {
-        JSValue name_val = JS_AtomToString(raw_ctx_, atom);
-        fn = JS_NewCFunctionData(raw_ctx_, fallback_cb, 0, 0, 1, &name_val);
-        JS_FreeValue(raw_ctx_, name_val);
-    }
-
-    if (JS_IsException(fn)) {
-        return fn;
-    }
-
-    method_trampoline_cache_.emplace(atom, fn);
-    return fn;
-}
-
-const godot::StringName &JSContextImpl::get_cached_method_name(int slot_id) const {
-    static const godot::StringName kEmpty;
-    if (slot_id < 0 || static_cast<size_t>(slot_id) >= cached_method_names_.size()) {
-        return kEmpty;
-    }
-    return cached_method_names_[static_cast<size_t>(slot_id)];
-}
-
-void JSContextImpl::free_method_trampoline_cache() {
-    if (!raw_ctx_) {
-        method_trampoline_cache_.clear();
-        cached_method_names_.clear();
-        resolved_member_cache_.clear();
-        object_type_ids_.clear();
-        return;
-    }
-    for (auto &kv : method_trampoline_cache_) {
-        JS_FreeValue(raw_ctx_, kv.second);
-    }
-    method_trampoline_cache_.clear();
-    cached_method_names_.clear();
-    resolved_member_cache_.clear();
-    object_type_ids_.clear();
-}
-
-void JSContextImpl::free_atom_cache() {
-    if (!raw_ctx_) {
-        atom_cache_.clear();
-        atom_to_sn_cache_.clear();
-        return;
-    }
-    for (auto &kv : atom_cache_) {
-        JS_FreeAtom(raw_ctx_, kv.second);
-    }
-    atom_cache_.clear();
-    for (auto &kv : atom_to_sn_cache_) {
-        JS_FreeAtom(raw_ctx_, kv.first);
-    }
-    atom_to_sn_cache_.clear();
-}
-
-JSValue JSContextImpl::find_cached_object_wrapper(uint64_t object_id) const {
-    auto it = object_wrapper_cache_.find(object_id);
-    return it != object_wrapper_cache_.end() ? it->second : JS_UNDEFINED;
-}
-
-void JSContextImpl::cache_object_wrapper(uint64_t object_id, JSValue js_obj) {
-    object_wrapper_cache_[object_id] = js_obj;
-}
-
-void JSContextImpl::erase_cached_object_wrapper(uint64_t object_id) {
-    object_wrapper_cache_.erase(object_id);
-}
-
-size_t JSContextImpl::add_custom_class_descriptor(const std::shared_ptr<CustomClassDescriptor> &desc) {
-    custom_classes_.push_back(desc);
-    return custom_classes_.size() - 1;
-}
-
-std::shared_ptr<CustomClassDescriptor> JSContextImpl::get_custom_class_descriptor(size_t idx) const {
-    return idx < custom_classes_.size() ? custom_classes_[idx] : nullptr;
-}
-
-size_t JSContextImpl::add_exposed_script(const godot::Ref<godot::Script> &script) {
-    exposed_scripts_.push_back(script);
-    return exposed_scripts_.size() - 1;
-}
-
-godot::Ref<godot::Script> JSContextImpl::get_exposed_script(size_t idx) const {
-    return idx < exposed_scripts_.size() ? exposed_scripts_[idx] : godot::Ref<godot::Script>();
-}
-
-void JSContextImpl::register_module_entry(const godot::String &name, RegisteredModuleEntry entry) {
-    godot::CharString utf8 = name.utf8();
-    registered_modules_[std::string(utf8.get_data(), static_cast<size_t>(utf8.length()))] = std::move(entry);
-}
-
-bool JSContextImpl::unregister_module_entry(const godot::String &name) {
-    godot::CharString utf8 = name.utf8();
-    return registered_modules_.erase(std::string(utf8.get_data(), static_cast<size_t>(utf8.length()))) > 0;
-}
-
-bool JSContextImpl::has_registered_module(const godot::String &name) const {
-    godot::CharString utf8 = name.utf8();
-    return registered_modules_.count(std::string(utf8.get_data(), static_cast<size_t>(utf8.length()))) > 0;
-}
-
-const RegisteredModuleEntry *JSContextImpl::find_registered_module(const godot::String &name) const {
-    godot::CharString utf8 = name.utf8();
-    auto it = registered_modules_.find(std::string(utf8.get_data(), static_cast<size_t>(utf8.length())));
-    return it != registered_modules_.end() ? &it->second : nullptr;
 }
 
 void JSContextImpl::emit_error(const godot::Ref<godot::JSError> &err) {
@@ -313,42 +139,23 @@ void JSContextImpl::finalize_dispose() {
         rt_impl_->timer_manager().cancel_context(this);
     }
 
-    for (auto &[signal, callback] : signal_connections_) {
-        if (signal.get_object() && signal.is_connected(callback)) {
-            signal.disconnect(callback);
-        }
-    }
-    signal_connections_.clear();
-    object_wrapper_cache_.clear();
-    registered_modules_.clear();
-    custom_classes_.clear();
-    exposed_scripts_.clear();
+    connections().disconnect_all();
+    modules().clear();
+    classes().clear();
 
     if (raw_ctx_) {
         if (has_capability(godot::JSRuntime::CAP_OS)) {
             js_std_clear_context_handlers(raw_ctx_);
         }
         JS_SetContextOpaque(raw_ctx_, nullptr);
-        free_method_trampoline_cache();
+        bindings_.clear();
         handle_registry_.invalidate_all(raw_ctx_);
-        free_atom_cache();
         JS_FreeContext(raw_ctx_);
         raw_ctx_ = nullptr;
     }
 
     if (rt_impl_) {
         rt_impl_->unregister_context(this);
-    }
-}
-
-void JSContextImpl::track_signal_connection(const godot::Signal &signal, const godot::Callable &callback) {
-    signal_connections_.emplace_back(signal, callback);
-}
-
-void JSContextImpl::untrack_signal_connection(const godot::Signal &signal, const godot::Callable &callback) {
-    auto it = std::find(signal_connections_.begin(), signal_connections_.end(), std::pair{signal, callback});
-    if (it != signal_connections_.end()) {
-        signal_connections_.erase(it);
     }
 }
 
@@ -417,7 +224,7 @@ Variant JSContext::eval(const String &p_code, const String &p_filename) {
     if (!impl_->check_owner_thread()) {
         return JSError::create(JSError::INVALID_STATE, "JSContext.eval called from non-owner thread", "ThreadError");
     }
-    if (impl_->in_module_loader()) {
+    if (impl_->modules().loading()) {
         Ref<JSError> err = JSError::create(JSError::INVALID_STATE, "Re-entrant eval inside JSModuleLoader is prohibited", "InvalidStateError");
         emit_signal("error_occurred", err);
         return err;
@@ -467,7 +274,7 @@ Variant JSContext::eval_module(const String &p_code, const String &p_module_name
     if (!impl_->check_owner_thread()) {
         return JSError::create(JSError::INVALID_STATE, "JSContext.eval_module called from non-owner thread", "ThreadError");
     }
-    if (impl_->in_module_loader()) {
+    if (impl_->modules().loading()) {
         Ref<JSError> err = JSError::create(JSError::INVALID_STATE, "Re-entrant eval_module inside JSModuleLoader is prohibited", "InvalidStateError");
         emit_signal("error_occurred", err);
         return err;
@@ -638,7 +445,7 @@ bool JSContext::set_global(const StringName &p_name, const Variant &p_value) {
             err = gdjs::extract_js_error(raw_ctx, JSError::SECURITY_ERROR, scope.did_time_out());
         } else {
             JSValue global_obj = JS_GetGlobalObject(raw_ctx);
-            JSAtom atom = impl_->get_atom(p_name);
+            JSAtom atom = impl_->bindings().get_atom(p_name);
             res = JS_SetProperty(raw_ctx, global_obj, atom, js_val);
             JS_FreeValue(raw_ctx, global_obj);
             if (res < 0) {
@@ -663,7 +470,7 @@ Variant JSContext::get_global(const StringName &p_name) {
     {
         gdjs::JSExecutionScope scope(impl_->runtime_impl(), true);
         JSValue global_obj = JS_GetGlobalObject(raw_ctx);
-        JSAtom atom = impl_->get_atom(p_name);
+        JSAtom atom = impl_->bindings().get_atom(p_name);
         JSValue val = JS_GetProperty(raw_ctx, global_obj, atom);
         JS_FreeValue(raw_ctx, global_obj);
         if (JS_IsException(val)) {
@@ -692,7 +499,7 @@ bool JSContext::has_global(const StringName &p_name) {
     }
     ::JSContext *raw_ctx = impl_->raw_context();
     JSValue global_obj = JS_GetGlobalObject(raw_ctx);
-    JSAtom atom = impl_->get_atom(p_name);
+    JSAtom atom = impl_->bindings().get_atom(p_name);
     int res = JS_HasProperty(raw_ctx, global_obj, atom);
     JS_FreeValue(raw_ctx, global_obj);
     return res == 1;
@@ -704,7 +511,7 @@ bool JSContext::delete_global(const StringName &p_name) {
     }
     ::JSContext *raw_ctx = impl_->raw_context();
     JSValue global_obj = JS_GetGlobalObject(raw_ctx);
-    JSAtom atom = impl_->get_atom(p_name);
+    JSAtom atom = impl_->bindings().get_atom(p_name);
     int res = JS_DeleteProperty(raw_ctx, global_obj, atom, 0);
     JS_FreeValue(raw_ctx, global_obj);
     return res == 1;
@@ -712,22 +519,12 @@ bool JSContext::delete_global(const StringName &p_name) {
 
 Error JSContext::register_module(const String &p_module_name, const Dictionary &p_exports) {
     if (is_disposed() || !impl_->check_owner_thread()) return ERR_UNAVAILABLE;
-    if (p_module_name.is_empty() || p_module_name == "os") return ERR_INVALID_PARAMETER;
-    gdjs::RegisteredModuleEntry entry;
-    entry.kind = gdjs::RegisteredModuleEntry::Kind::SYNTHETIC_DICT;
-    entry.exports = p_exports;
-    impl_->register_module_entry(p_module_name, std::move(entry));
-    return OK;
+    return impl_->modules().register_module(p_module_name, p_exports);
 }
 
 Error JSContext::register_module_source(const String &p_module_name, const String &p_source_code) {
     if (is_disposed() || !impl_->check_owner_thread()) return ERR_UNAVAILABLE;
-    if (p_module_name.is_empty() || p_module_name == "os") return ERR_INVALID_PARAMETER;
-    gdjs::RegisteredModuleEntry entry;
-    entry.kind = gdjs::RegisteredModuleEntry::Kind::SOURCE;
-    entry.source_code = p_source_code;
-    impl_->register_module_entry(p_module_name, std::move(entry));
-    return OK;
+    return impl_->modules().register_module_source(p_module_name, p_source_code);
 }
 
 Error JSContext::register_module_bytecode(
@@ -735,23 +532,17 @@ Error JSContext::register_module_bytecode(
     const PackedByteArray &p_bytecode,
     const Ref<JSBytecodeOptions> &p_options) {
     if (is_disposed() || !impl_->check_owner_thread()) return ERR_UNAVAILABLE;
-    if (p_module_name.is_empty() || p_module_name == "os") return ERR_INVALID_PARAMETER;
-    gdjs::RegisteredModuleEntry entry;
-    entry.kind = gdjs::RegisteredModuleEntry::Kind::BYTECODE;
-    entry.bytecode = p_bytecode;
-    entry.bytecode_options = p_options;
-    impl_->register_module_entry(p_module_name, std::move(entry));
-    return OK;
+    return impl_->modules().register_module_bytecode(p_module_name, p_bytecode, p_options);
 }
 
 bool JSContext::unregister_module(const String &p_module_name) {
     if (is_disposed() || !impl_->check_owner_thread()) return false;
-    return impl_->unregister_module_entry(p_module_name);
+    return impl_->modules().erase(p_module_name);
 }
 
 bool JSContext::has_registered_module(const String &p_module_name) const {
-    if (is_disposed()) return false;
-    return impl_->has_registered_module(p_module_name);
+    if (is_disposed() || !impl_->check_owner_thread()) return false;
+    return impl_->modules().contains(p_module_name);
 }
 
 Error JSContext::register_builtin_types(const PackedStringArray &p_type_names) {
@@ -833,7 +624,7 @@ JSValue get_godot_binding(::JSContext *ctx, JSValueConst, int argc, JSValueConst
 
     auto *impl = static_cast<gdjs::JSContextImpl *>(JS_GetContextOpaque(ctx));
     JSAtom key = JS_ValueToAtom(ctx, args[1]);
-    const StringName *name = impl->get_string_name(key);
+    const StringName *name = impl->bindings().get_string_name(key);
     if (!name) {
         JS_FreeAtom(ctx, key);
         return JS_UNDEFINED;
@@ -883,7 +674,7 @@ namespace godot {
 
 void JSContext::set_excluded_members(const PackedStringArray &members) {
     if (!is_disposed() && impl_->check_owner_thread()) {
-        impl_->set_excluded_members(members);
+        impl_->bindings().set_excluded_members(members);
     }
 }
 

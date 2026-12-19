@@ -1,10 +1,13 @@
 #include "interop/js_class_builder.h"
+#include "interop/class_registry.h"
 
+#include <unordered_map>
 #include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 
+#include "core/js_context.h"
 #include "core/js_error.h"
 #include "core/js_runtime.h"
 #include "interop/marshaller.h"
@@ -12,6 +15,20 @@
 #include "proxies/js_function.h"
 
 namespace gdjs {
+
+struct CustomPropertyDef {
+    godot::Callable getter;
+    godot::Callable setter;
+};
+
+struct CustomClassDescriptor {
+    godot::StringName class_name;
+    godot::Callable constructor;
+    std::unordered_map<godot::StringName, godot::Callable, StringNameHash> methods;
+    std::unordered_map<godot::StringName, CustomPropertyDef, StringNameHash> properties;
+    std::unordered_map<godot::StringName, godot::Callable, StringNameHash> static_methods;
+    std::unordered_map<godot::StringName, godot::Variant, StringNameHash> constants;
+};
 
 namespace {
 
@@ -54,7 +71,7 @@ JSValue custom_class_ctor_cb(
 
     int64_t desc_idx = -1;
     JS_ToInt64(ctx, &desc_idx, func_data[0]);
-    auto desc = ctx_impl->get_custom_class_descriptor(static_cast<size_t>(desc_idx));
+    auto desc = ctx_impl->classes().descriptor(static_cast<size_t>(desc_idx));
     if (!desc) {
         return JS_ThrowInternalError(ctx, "Invalid custom class descriptor");
     }
@@ -228,7 +245,7 @@ JSValue custom_class_static_method_cb(
     }
     int64_t desc_idx = -1;
     JS_ToInt64(ctx, &desc_idx, func_data[0]);
-    auto desc = ctx_impl->get_custom_class_descriptor(static_cast<size_t>(desc_idx));
+    auto desc = ctx_impl->classes().descriptor(static_cast<size_t>(desc_idx));
     if (!desc) {
         return JS_ThrowInternalError(ctx, "Invalid custom class descriptor");
     }
@@ -276,7 +293,7 @@ JSValue script_class_ctor_cb(
 
     int64_t script_idx = -1;
     JS_ToInt64(ctx, &script_idx, func_data[0]);
-    godot::Ref<godot::Script> script = ctx_impl->get_exposed_script(static_cast<size_t>(script_idx));
+    godot::Ref<godot::Script> script = ctx_impl->classes().script(static_cast<size_t>(script_idx));
     if (script.is_null()) {
         return JS_ThrowInternalError(ctx, "Exposed Script is no longer valid");
     }
@@ -339,7 +356,7 @@ godot::Error expose_script_class_in_context(
     }
 
     ::JSContext *raw_ctx = ctx_impl->raw_context();
-    size_t idx = ctx_impl->add_exposed_script(script);
+    size_t idx = ctx_impl->classes().add_script(script);
     JSValue idx_val = JS_NewInt64(raw_ctx, static_cast<int64_t>(idx));
 
     JSValue proto = JS_NewObject(raw_ctx);
@@ -358,7 +375,7 @@ godot::Error expose_script_class_in_context(
         }
         JSValue cval = Marshaller::variant_to_js(ctx_impl, constants[ckeys[i]]);
         if (!JS_IsException(cval)) {
-            JSAtom catom = ctx_impl->get_atom(godot::StringName(cname));
+            JSAtom catom = ctx_impl->bindings().get_atom(godot::StringName(cname));
             JS_DefinePropertyValue(raw_ctx, ctor, catom, cval, JS_PROP_ENUMERABLE);
         } else {
             JSValue ignored = JS_GetException(raw_ctx);
@@ -367,7 +384,7 @@ godot::Error expose_script_class_in_context(
     }
 
     JSValue global = JS_GetGlobalObject(raw_ctx);
-    JSAtom class_atom = ctx_impl->get_atom(js_class_name);
+    JSAtom class_atom = ctx_impl->bindings().get_atom(js_class_name);
     JS_SetProperty(raw_ctx, global, class_atom, ctor);
     JS_FreeValue(raw_ctx, global);
     JS_FreeValue(raw_ctx, proto);
@@ -440,14 +457,14 @@ Variant JSClassBuilder::build() {
     built_ = true;
 
     ::JSContext *raw_ctx = ctx_impl->raw_context();
-    size_t desc_idx = ctx_impl->add_custom_class_descriptor(descriptor_);
+    size_t desc_idx = ctx_impl->classes().add_descriptor(descriptor_);
     JSValue idx_val = JS_NewInt64(raw_ctx, static_cast<int64_t>(desc_idx));
 
     JSValue proto = JS_NewObject(raw_ctx);
 
     // Bind instance methods
     for (const auto &kv : descriptor_->methods) {
-        JSAtom atom = ctx_impl->get_atom(kv.first);
+        JSAtom atom = ctx_impl->bindings().get_atom(kv.first);
         JSValue name_val = JS_AtomToString(raw_ctx, atom);
         JSValue fn = JS_NewCFunctionData(raw_ctx, &gdjs::custom_class_method_cb, 0, 0, 1, &name_val);
         JS_FreeValue(raw_ctx, name_val);
@@ -456,7 +473,7 @@ Variant JSClassBuilder::build() {
 
     // Bind instance getter/setter properties
     for (const auto &kv : descriptor_->properties) {
-        JSAtom atom = ctx_impl->get_atom(kv.first);
+        JSAtom atom = ctx_impl->bindings().get_atom(kv.first);
         JSValue name_val = JS_AtomToString(raw_ctx, atom);
         JSValue getter = kv.second.getter.is_valid()
                              ? JS_NewCFunctionData(raw_ctx, &gdjs::custom_class_getter_cb, 0, 0, 1, &name_val)
@@ -479,7 +496,7 @@ Variant JSClassBuilder::build() {
 
     // Bind static methods
     for (const auto &kv : descriptor_->static_methods) {
-        JSAtom atom = ctx_impl->get_atom(kv.first);
+        JSAtom atom = ctx_impl->bindings().get_atom(kv.first);
         JSValue data[2] = {idx_val, JS_AtomToString(raw_ctx, atom)};
         JSValue fn = JS_NewCFunctionData(raw_ctx, &gdjs::custom_class_static_method_cb, 0, 0, 2, data);
         JS_FreeValue(raw_ctx, data[1]);
@@ -488,7 +505,7 @@ Variant JSClassBuilder::build() {
 
     // Bind static constants
     for (const auto &kv : descriptor_->constants) {
-        JSAtom atom = ctx_impl->get_atom(kv.first);
+        JSAtom atom = ctx_impl->bindings().get_atom(kv.first);
         JSValue cval = gdjs::Marshaller::variant_to_js(ctx_impl.get(), kv.second);
         if (!JS_IsException(cval)) {
             JS_DefinePropertyValue(raw_ctx, ctor, atom, cval, JS_PROP_ENUMERABLE);
@@ -505,7 +522,7 @@ Variant JSClassBuilder::build() {
 
     if (register_as_global_ && !descriptor_->class_name.is_empty()) {
         JSValue global = JS_GetGlobalObject(raw_ctx);
-        JSAtom class_atom = ctx_impl->get_atom(descriptor_->class_name);
+        JSAtom class_atom = ctx_impl->bindings().get_atom(descriptor_->class_name);
         JS_SetProperty(raw_ctx, global, class_atom, ctor); // takes ownership of ctor
         JS_FreeValue(raw_ctx, global);
     } else {

@@ -22,7 +22,7 @@ func _run_tests() -> void:
 	# 3. Safe deferred dispose() called synchronously inside host callback
 	var cb_rt := JSRuntime.new()
 	var cb_ctx := cb_rt.create_context(JSRuntime.CAP_DEFAULT | JSRuntime.CAP_CONSOLE)
-	cb_rt.console_logged.connect(func(_lvl, _msg, _c): cb_rt.dispose())
+	cb_rt.console_logged.connect(func(_lvl, _msg, _c): cb_rt.dispose(), CONNECT_ONE_SHOT)
 	cb_ctx.eval("console.log('trigger dispose'); 42;")
 	assert_true(cb_rt.is_disposed() and cb_ctx.is_disposed(), "dispose() inside console_logged callback completes safely")
 
@@ -42,3 +42,14 @@ func _run_tests() -> void:
 	var hang_err = g_ctx2.get_global("hang")
 	assert_is_error(hang_err, JSError.TIMEOUT_ERROR, "get_global getter respects timeout")
 	g_rt2.dispose()
+
+	# Queue context-only disposal while the shared runtime is active.
+	var shared := JSRuntime.new()
+	var first := shared.create_context(JSRuntime.CAP_DEFAULT | JSRuntime.CAP_CONSOLE)
+	var second := shared.create_context()
+	shared.console_logged.connect(func(_level, _msg, source): source.dispose(), CONNECT_ONE_SHOT)
+	first.eval("console.log('dispose one context')")
+	assert_true(first.is_disposed(), "Context disposal processed after callback")
+	assert_eq(shared.get_execution_stats()["context_count"], 1, "Deferred context removed on scope exit")
+	assert_eq(second.eval("6 * 7"), 42, "Sibling survives deferred disposal")
+	shared.dispose()

@@ -35,7 +35,7 @@ void godot_object_finalizer(::JSRuntime *rt, JSValue val) {
     }
 
     if (auto ctx_impl = opaque->ctx_impl_weak.lock()) {
-        ctx_impl->erase_cached_object_wrapper(opaque->object_id);
+        ctx_impl->bindings().erase_cached_object_wrapper(opaque->object_id);
     }
 
     // Never release Ref<RefCounted> directly inside QuickJS GC finalizer (prevents GC reentrancy).
@@ -67,11 +67,27 @@ void refresh_script_identity(JSContextImpl *ctx_impl, GodotObjectOpaque &opaque,
     const uint64_t script_id = script ? script->get_instance_id() : 0;
     if (opaque.type_id == 0 || opaque.cached_script_id != script_id) {
         opaque.cached_script_id = script_id;
-        opaque.type_id = ctx_impl->get_or_assign_object_type_id(opaque.cached_class_name, script_id);
+        opaque.type_id = ctx_impl->bindings().get_or_assign_object_type_id(opaque.cached_class_name, script_id);
     }
 }
 
-// Shared zero-Array invocation core using stack-allocated Variant args + Variant::callp.
+JSValue dispatch_method(::JSContext *ctx, JSContextImpl *ctx_impl, godot::Object &object,
+                        const godot::StringName &method_name, const godot::Variant **args, int argc) {
+    godot::Variant target(&object);
+    godot::Variant ret;
+    GDExtensionCallError call_err{};
+    target.callp(method_name, args, argc, ret, call_err);
+
+    if (call_err.error != GDEXTENSION_CALL_OK) {
+        return JS_ThrowTypeError(ctx, "Godot method '%s' call failed (error %d)",
+                                 godot::String(method_name).utf8().get_data(),
+                                 static_cast<int>(call_err.error));
+    }
+
+    return Marshaller::variant_to_js(ctx_impl, ret);
+}
+
+// The method name is copied before any reentrant call can grow the slot table.
 JSValue invoke_godot_method_fast(
     ::JSContext *ctx,
     JSContextImpl *ctx_impl,
@@ -86,10 +102,13 @@ JSValue invoke_godot_method_fast(
         return JS_EXCEPTION;
     }
 
-    if (ctx_impl->is_member_excluded(method_name)) {
+    if (ctx_impl->bindings().is_member_excluded(method_name)) {
         return JS_ThrowTypeError(ctx, "Access denied to Godot method '%s'",
                                  godot::String(method_name).utf8().get_data());
     }
+
+    // Getters need neither Variant storage nor argument conversion.
+    if (argc == 0) return dispatch_method(ctx, ctx_impl, *obj, method_name, nullptr, 0);
 
     constexpr int kInlineArgs = 8;
     godot::Variant inline_args[kInlineArgs];
@@ -113,30 +132,17 @@ JSValue invoke_godot_method_fast(
         ptrs_buf[i] = &args_buf[i];
     }
 
-    if (argc > 0) {
-        if (ctx_impl->is_disposed()) {
-            return JS_ThrowInternalError(ctx, "JSContext is disposed");
-        }
-        obj = validate_live_object(ctx, opaque);
-        if (!obj) {
-            return JS_EXCEPTION;
-        }
-        if (ctx_impl->is_member_excluded(method_name)) {
-            return JS_ThrowTypeError(ctx, "Access denied to Godot method '%s'", godot::String(method_name).utf8().get_data());
-        }
+    if (ctx_impl->is_disposed()) {
+        return JS_ThrowInternalError(ctx, "JSContext is disposed");
     }
-    godot::Variant target(obj);
-    godot::Variant ret;
-    GDExtensionCallError call_err{};
-    target.callp(method_name, ptrs_buf, argc, ret, call_err);
-
-    if (call_err.error != GDEXTENSION_CALL_OK) {
-        return JS_ThrowTypeError(ctx, "Godot method '%s' call failed (error %d)",
-                                 godot::String(method_name).utf8().get_data(),
-                                 static_cast<int>(call_err.error));
+    obj = validate_live_object(ctx, opaque);
+    if (!obj) {
+        return JS_EXCEPTION;
     }
-
-    return Marshaller::variant_to_js(ctx_impl, ret);
+    if (ctx_impl->bindings().is_member_excluded(method_name)) {
+        return JS_ThrowTypeError(ctx, "Access denied to Godot method '%s'", godot::String(method_name).utf8().get_data());
+    }
+    return dispatch_method(ctx, ctx_impl, *obj, method_name, ptrs_buf, argc);
 }
 
 // Primary fast trampoline: O(1) slot lookup via QuickJS magic integer (no CFunctionData closure).
@@ -150,7 +156,7 @@ JSValue js_godot_object_method_trampoline_magic(
     if (!ctx_impl || ctx_impl->is_disposed()) {
         return JS_ThrowInternalError(ctx, "JSContext is disposed");
     }
-    const godot::StringName &method_name = ctx_impl->get_cached_method_name(magic);
+    const godot::StringName &method_name = ctx_impl->bindings().get_cached_method_name(magic);
     return invoke_godot_method_fast(ctx, ctx_impl, this_val, method_name, argc, argv);
 }
 
@@ -176,7 +182,8 @@ JSValue js_godot_object_method_trampoline_fallback(
     return invoke_godot_method_fast(ctx, ctx_impl, this_val, method_name, argc, argv);
 }
 
-JSValue lookup_prototype_property(::JSContext *ctx, JSValueConst obj_val, JSAtom atom, bool *r_found) {
+JSValue lookup_prototype_property(::JSContext *ctx, const ObjectBindings &bindings,
+                                      JSValueConst obj_val, JSAtom atom, JSValueConst receiver, bool *r_found) {
     *r_found = false;
     JSValue proto = JS_GetPrototype(ctx, obj_val);
     if (JS_IsException(proto)) {
@@ -191,7 +198,7 @@ JSValue lookup_prototype_property(::JSContext *ctx, JSValueConst obj_val, JSAtom
             return JS_EXCEPTION;
         }
         if (has_property == 1) {
-            JSValue proto_val = JS_GetProperty(ctx, proto, atom);
+            JSValue proto_val = bindings.read_prototype(proto, atom, receiver);
             JS_FreeValue(ctx, proto);
             *r_found = true;
             return proto_val;
@@ -214,7 +221,7 @@ JSValue godot_object_exotic_get(
     ::JSContext *ctx,
     JSValueConst obj_val,
     JSAtom atom,
-    JSValueConst /*receiver*/) {
+    JSValueConst receiver) {
     auto *ctx_impl = static_cast<JSContextImpl *>(JS_GetContextOpaque(ctx));
     if (!ctx_impl || ctx_impl->is_disposed()) {
         return JS_ThrowInternalError(ctx, "JSContext is disposed");
@@ -229,53 +236,52 @@ JSValue godot_object_exotic_get(
     if (!obj) {
         return JS_EXCEPTION;
     }
-    refresh_script_identity(ctx_impl, *opaque, *obj);
-    if (const auto *resolved = ctx_impl->find_resolved_member(opaque->type_id, atom)) {
-        if (resolved->is_method) {
-            return JS_DupValue(ctx, resolved->method_trampoline);
-        }
-        return read_godot_member(ctx_impl, obj, *resolved->member_name);
-    }
-
-    const auto *member_ptr = ctx_impl->get_string_name(atom);
-    if (member_ptr && ctx_impl->is_member_excluded(*member_ptr)) {
-        return JS_UNDEFINED;
-    }
-
-    // Cold path (first access for this (type_id, atom) pair):
+    auto &bindings = ctx_impl->bindings();
+    // A shared Godot type may have many mutable JS prototypes. Resolve those first.
     if (opaque->has_custom_proto) {
+        const auto *name = bindings.get_string_name(atom);
+        if (name && bindings.is_member_excluded(*name)) return JS_UNDEFINED;
         bool found = false;
-        JSValue pval = lookup_prototype_property(ctx, obj_val, atom, &found);
-        if (found) {
-            return pval;
-        }
-        if (ctx_impl->is_disposed()) {
-            return JS_ThrowInternalError(ctx, "JSContext is disposed");
-        }
+        JSValue value = lookup_prototype_property(ctx, bindings, obj_val, atom, receiver, &found);
+        if (found) return value;
+        // A proxy trap may re-enter Godot, dispose the context or replace the script.
+        if (ctx_impl->is_disposed()) return JS_ThrowInternalError(ctx, "JSContext is disposed");
         obj = validate_live_object(ctx, opaque);
-        if (!obj) {
-            return JS_EXCEPTION;
-        }
-        refresh_script_identity(ctx_impl, *opaque, *obj);
+        if (!obj) return JS_EXCEPTION;
     }
 
-    if (!member_ptr) {
+    // A previously non-method name can become a method when a script changes.
+    // Ask only about that name. Never cache a value or skip the live-object check.
+    const auto *resolved = bindings.find_resolved_member(opaque->type_id, atom);
+    if (resolved && !resolved->is_method) {
+        const auto *name = resolved->member_name;
+        if (!godot::internal::gdextension_interface_object_has_script_method(obj->_owner, name->_native_ptr())) {
+            return read_godot_member(ctx_impl, obj, *name);
+        }
+    }
+
+    refresh_script_identity(ctx_impl, *opaque, *obj);
+    resolved = bindings.find_resolved_member(opaque->type_id, atom);
+    if (resolved && resolved->is_method) return JS_DupValue(ctx, resolved->method_trampoline);
+
+    const auto *member_ptr = bindings.get_string_name(atom);
+    if (!member_ptr || bindings.is_member_excluded(*member_ptr)) {
         return JS_UNDEFINED;
     }
 
     const godot::StringName &member = *member_ptr;
-    JSContextImpl::ResolvedMemberEntry entry;
+    ObjectBindings::ResolvedMemberEntry entry;
     entry.member_name = member_ptr;
     entry.is_method = obj->has_method(member);
     if (entry.is_method) {
-        entry.method_trampoline = ctx_impl->get_or_create_method_trampoline(
+        entry.method_trampoline = bindings.get_or_create_method_trampoline(
             atom, member, &js_godot_object_method_trampoline_magic, &js_godot_object_method_trampoline_fallback);
         if (JS_IsException(entry.method_trampoline)) {
             return JS_EXCEPTION;
         }
     }
 
-    const auto &stored = ctx_impl->cache_resolved_member(opaque->type_id, atom, entry);
+    const auto &stored = bindings.cache_resolved_member(opaque->type_id, atom, entry);
     if (stored.is_method) {
         return JS_DupValue(ctx, stored.method_trampoline);
     }
@@ -301,12 +307,12 @@ int godot_object_exotic_set(
         return -1;
     }
 
-    const godot::StringName *member_ptr = ctx_impl->get_string_name(atom);
+    const godot::StringName *member_ptr = ctx_impl->bindings().get_string_name(atom);
     if (!member_ptr) {
         return 0;
     }
     const godot::StringName &member = *member_ptr;
-    if (ctx_impl->is_member_excluded(member)) {
+    if (ctx_impl->bindings().is_member_excluded(member)) {
         JS_ThrowTypeError(ctx, "Write access denied to Godot property '%s'", godot::String(member).utf8().get_data());
         return -1;
     }
@@ -315,17 +321,21 @@ int godot_object_exotic_set(
     if (!Marshaller::try_js_to_variant(ctx_impl, value, gd_val)) {
         return -1;
     }
-    if (ctx_impl->is_disposed()) {
-        JS_ThrowInternalError(ctx, "JSContext is disposed");
-        return -1;
-    }
-    obj = validate_live_object(ctx, opaque);
-    if (!obj) {
-        return -1;
-    }
-    if (ctx_impl->is_member_excluded(member)) {
-        JS_ThrowTypeError(ctx, "Write access denied to Godot property '%s'", godot::String(member).utf8().get_data());
-        return -1;
+    // Primitive conversion cannot run a getter or call back into Godot.
+    // Revalidate after object conversion, which can run arbitrary user code.
+    if (JS_IsObject(value)) {
+        if (ctx_impl->is_disposed()) {
+            JS_ThrowInternalError(ctx, "JSContext is disposed");
+            return -1;
+        }
+        obj = validate_live_object(ctx, opaque);
+        if (!obj) {
+            return -1;
+        }
+        if (ctx_impl->bindings().is_member_excluded(member)) {
+            JS_ThrowTypeError(ctx, "Write access denied to Godot property '%s'", godot::String(member).utf8().get_data());
+            return -1;
+        }
     }
     obj->set(member, gd_val);
     return 1;
@@ -359,7 +369,7 @@ JSValue wrap_godot_object(JSContextImpl *ctx_impl, godot::Object *obj, JSValueCo
 
     uint64_t obj_id = obj->get_instance_id();
 
-    JSValue cached = ctx_impl->find_cached_object_wrapper(obj_id);
+    JSValue cached = ctx_impl->bindings().find_cached_object_wrapper(obj_id);
     if (!JS_IsUndefined(cached)) {
         return JS_DupValue(raw_ctx, cached);
     }
@@ -392,7 +402,7 @@ JSValue wrap_godot_object(JSContextImpl *ctx_impl, godot::Object *obj, JSValueCo
     }
 
     JS_SetOpaque(js_obj, opaque);
-    ctx_impl->cache_object_wrapper(obj_id, js_obj);
+    ctx_impl->bindings().cache_object_wrapper(obj_id, js_obj);
     return js_obj;
 }
 

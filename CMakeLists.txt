@@ -28,6 +28,9 @@ set(GDJS_SOURCES
     src/host/timers.cpp
     src/host/console.cpp
     src/interop/callable_bridge.cpp
+    src/values/packed_arrays.cpp
+    src/invoke/js_invoker.cpp
+    src/interop/object_bindings.cpp
     src/interop/object_wrapper.cpp
     src/interop/native_value.cpp
     src/interop/marshaller.cpp
@@ -61,6 +64,8 @@ if(MSVC)
 else()
     target_compile_options(godot_js_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
+
+set(GDJS_OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin" CACHE PATH "Plugin binary output directory")
 
 # Output naming matching .gdextension convention
 set(GDJS_PLATFORM_NAME "unknown")
@@ -104,10 +109,10 @@ endif()
 set_target_properties(godot_js_runtime PROPERTIES
     PREFIX "lib"
     OUTPUT_NAME "godot_js_runtime.${GDJS_PLATFORM_NAME}.${GDJS_TARGET_TYPE}.${GDJS_ARCH_NAME}"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
-    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
-    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/example/addons/godot_js_runtime/bin"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${GDJS_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${GDJS_OUTPUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${GDJS_OUTPUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${GDJS_OUTPUT_DIR}"
 )
 
 if(APPLE)

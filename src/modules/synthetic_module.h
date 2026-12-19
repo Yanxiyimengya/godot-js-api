@@ -15,20 +15,6 @@ class JSContextImpl;
 class JSRuntimeImpl;
 struct RuntimeClassIDs;
 
-struct RegisteredModuleEntry {
-    enum class Kind {
-        SYNTHETIC_DICT,
-        SOURCE,
-        BYTECODE,
-    };
-
-    Kind kind = Kind::SOURCE;
-    godot::Dictionary exports;
-    godot::String source_code;
-    godot::PackedByteArray bytecode;
-    godot::Ref<godot::JSBytecodeOptions> bytecode_options;
-};
-
 // Registers private-value carrier class and module loader callbacks on JSRuntime.
 void register_module_system_on_runtime(::JSRuntime *raw_rt, JSRuntimeImpl *rt_impl, const RuntimeClassIDs &ids);
 

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <unordered_set>
 
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
@@ -30,10 +29,7 @@ public:
     static godot::Dictionary js_object_to_dictionary(JSContextImpl *ctx_impl, JSValueConst obj, int max_depth);
 
 private:
-    struct ConversionState {
-        size_t remaining_entries = kMaxContainerEntries;
-        std::unordered_set<void *> visited;
-    };
+    struct ConversionState;
 
     static godot::Dictionary convert_object(
         JSContextImpl *ctx_impl, JSValueConst obj, int depth, int max_depth, ConversionState &state);
@@ -42,7 +38,7 @@ private:
         const godot::Variant &val,
         int depth,
         int max_depth,
-        std::unordered_set<const void *> *visited);
+        size_t &remaining);
 
     static godot::Variant js_to_variant_impl(
         JSContextImpl *ctx_impl,

@@ -174,6 +174,8 @@
 
 读取耗时、超时、上下文、句柄、队列和事件计数。`os_events_executed` 为成功派发的 `os` 事件数。
 
+cached_names 和 cached_members 分别汇总各上下文当前缓存的名称和已解析的成员条目数。字典数据键不会常驻名称缓存。
+
 ### get_memory_usage {#method-7}
 
 `get_memory_usage() → Dictionary`

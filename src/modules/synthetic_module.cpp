@@ -1,4 +1,5 @@
 #include <quickjs-libc.h>
+#include "modules/module_registry.h"
 
 #include "modules/synthetic_module.h"
 
@@ -116,7 +117,7 @@ char *gdjs_module_normalize(::JSContext *ctx, const char *base_name, const char 
     godot::String base = godot::String::utf8(base_name ? base_name : "");
 
     // 1. Registered module in current context -> exact match bypasses loader normalization.
-    if (spec == "os" || ctx_impl->has_registered_module(spec)) {
+    if (spec == "os" || ctx_impl->modules().contains(spec)) {
         godot::CharString utf8 = spec.utf8();
         char *res = static_cast<char *>(js_malloc(ctx, static_cast<size_t>(utf8.length()) + 1));
         if (res) {
@@ -130,9 +131,8 @@ char *gdjs_module_normalize(::JSContext *ctx, const char *base_name, const char 
     auto loader_ref = ctx_impl->runtime_impl()->get_module_loader();
     auto *loader = godot::Object::cast_to<godot::JSModuleLoader>(loader_ref.ptr());
     if (loader) {
-        ctx_impl->set_in_module_loader(true);
+        ModuleRegistry::LoaderScope scope(ctx_impl->modules());
         resolved = loader->resolve_specifier(base, spec);
-        ctx_impl->set_in_module_loader(false);
     } else {
         resolved = normalize_relative_path(base, spec);
     }
@@ -184,7 +184,7 @@ JSModuleDef *gdjs_module_loader(::JSContext *ctx, const char *module_name, void 
     }
 
     // 1. Check context's registered virtual modules first.
-    if (const auto *entry = ctx_impl->find_registered_module(mod_name)) {
+    if (const auto *entry = ctx_impl->modules().find(mod_name)) {
         switch (entry->kind) {
             case RegisteredModuleEntry::Kind::SYNTHETIC_DICT:
                 return create_synthetic_module(ctx_impl, mod_name, entry->exports);
@@ -210,9 +210,11 @@ JSModuleDef *gdjs_module_loader(::JSContext *ctx, const char *module_name, void 
         return nullptr;
     }
 
-    ctx_impl->set_in_module_loader(true);
-    godot::Variant loaded = loader->load_module(mod_name);
-    ctx_impl->set_in_module_loader(false);
+    godot::Variant loaded;
+    {
+        ModuleRegistry::LoaderScope scope(ctx_impl->modules());
+        loaded = loader->load_module(mod_name);
+    }
 
     switch (loaded.get_type()) {
         case godot::Variant::STRING:

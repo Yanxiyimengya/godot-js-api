@@ -33,7 +33,6 @@ class TimerManager;
 struct RuntimeClassIDs {
     JSClassID godot_object = 0;
     JSClassID custom_class = 0;
-    JSClassID callable_data = 0;
     JSClassID synthetic_module_private = 0;
     JSClassID native_value = 0;
     JSClassID builtin_vector2 = 0;
@@ -155,6 +154,7 @@ private:
 
     godot::Ref<godot::RefCounted> module_loader_;
     std::vector<std::weak_ptr<JSContextImpl>> contexts_;
+    std::atomic<bool> has_pending_disposals_{false};
     std::mutex pending_dispose_mutex_;
     std::vector<std::shared_ptr<JSContextImpl>> pending_dispose_contexts_;
     bool accepting_context_disposals_ = true; // Protected by pending_dispose_mutex_.
